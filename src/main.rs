@@ -1,3 +1,6 @@
+#[cfg(all(test, windows))]
+mod native_copy_proof;
+
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -221,6 +224,105 @@ fn check_user_path(_: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+fn volume_from_handle(file: &std::fs::File) -> io::Result<(Vec<u16>, u32)> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeInformationByHandleW(
+            file: *mut c_void,
+            volume_name: *mut u16,
+            volume_name_size: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            flags: *mut u32,
+            fs_name: *mut u16,
+            fs_name_size: u32,
+        ) -> i32;
+    }
+
+    let mut flags = 0;
+    let mut name = [0u16; 261];
+    // The owned file handle is live, and both output buffers are writable.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut flags,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let name = name.split(|c| *c == 0).next().unwrap_or_default();
+    Ok((name.to_vec(), flags))
+}
+#[cfg(windows)]
+fn read_only_cdfs_without_streams(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Resolve capability from the already checked file's handle, not a drive-letter guess.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let (name, flags) = volume_from_handle(&file)?;
+    Ok(known_streamless_volume(&name, flags))
+}
+
+#[cfg(windows)]
+fn known_streamless_volume(name: &[u16], flags: u32) -> bool {
+    const CDFS: &[u16] = &[67, 68, 70, 83];
+    const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+    name == CDFS && (flags & (FILE_NAMED_STREAMS | FILE_READ_ONLY_VOLUME)) == FILE_READ_ONLY_VOLUME
+}
+
+#[cfg(windows)]
+fn stream_search_failure(
+    error: io::Error,
+    query: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<()> {
+    match error.raw_os_error() {
+        Some(38) => Ok(()), // ERROR_HANDLE_EOF: no streams.
+        Some(87) if matches!(query(), Ok(true)) => Ok(()), // Only proved streamless CDFS.
+        _ => Err(error),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn stream_search_failure_requires_known_read_only_streamless_volume() {
+    let cdfs = "CDFS".encode_utf16().collect::<Vec<_>>();
+    let ntfs = "NTFS".encode_utf16().collect::<Vec<_>>();
+    assert!(known_streamless_volume(&cdfs, 0x0008_0000));
+    assert!(!known_streamless_volume(&cdfs, 0x000c_0000));
+    assert!(!known_streamless_volume(&cdfs, 0));
+    assert!(!known_streamless_volume(&ntfs, 0x0008_0000));
+    assert!(stream_search_failure(io::Error::from_raw_os_error(87), || Ok(true)).is_ok());
+    for query in [Ok(false), Err(io::Error::from_raw_os_error(5))] {
+        assert_eq!(
+            stream_search_failure(io::Error::from_raw_os_error(87), || query)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(87)
+        );
+    }
+    assert_eq!(
+        stream_search_failure(io::Error::from_raw_os_error(5), || panic!())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(5)
+    );
+    assert!(stream_search_failure(io::Error::from_raw_os_error(38), || panic!()).is_ok());
+}
+#[cfg(windows)]
 fn ensure_no_named_streams(path: &Path) -> io::Result<()> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt};
     #[repr(C)]
@@ -239,7 +341,7 @@ fn ensure_no_named_streams(path: &Path) -> io::Result<()> {
         fn FindNextStreamW(handle: *mut c_void, data: *mut Data) -> i32;
         fn FindClose(handle: *mut c_void) -> i32;
     }
-    let path = path
+    let wide_path = path
         .as_os_str()
         .encode_wide()
         .chain([0])
@@ -249,14 +351,11 @@ fn ensure_no_named_streams(path: &Path) -> io::Result<()> {
         name: [0; 296],
     };
     // The string is NUL-terminated, and the output buffer has WIN32_FIND_STREAM_DATA layout.
-    let handle = unsafe { FindFirstStreamW(path.as_ptr(), 0, &mut data, 0) };
+    let handle = unsafe { FindFirstStreamW(wide_path.as_ptr(), 0, &mut data, 0) };
     if handle as isize == -1 {
-        let e = io::Error::last_os_error();
-        return if e.raw_os_error() == Some(38) {
-            Ok(())
-        } else {
-            Err(e)
-        };
+        return stream_search_failure(io::Error::last_os_error(), || {
+            read_only_cdfs_without_streams(path)
+        });
     }
     let first = data.name.split(|u| *u == 0).next().unwrap_or_default();
     let default = "::$DATA".encode_utf16().collect::<Vec<_>>();
@@ -288,6 +387,111 @@ async fn check_streams(path: &Path) -> io::Result<()> {
         let _ = path;
         Ok(())
     }
+}
+
+fn check_storage_profile(meta: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let attributes = meta.file_attributes();
+        let reason = if attributes & 0x4000 != 0 {
+            Some("encrypted (EFS) items are not supported")
+        } else if attributes & 0x0200 != 0 {
+            Some("sparse files are not supported")
+        } else if attributes & 0x0800 != 0 {
+            Some("compressed items are not supported")
+        } else if attributes & (0x1000 | 0x0040_0000) != 0 {
+            Some("offline or recall-on-access items are not supported")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(invalid(reason));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = meta;
+    Ok(())
+}
+#[cfg(windows)]
+async fn preserve_ntfs_write_time(
+    source: &fs::File,
+    staged: &Path,
+    initial: std::time::SystemTime,
+) -> io::Result<()> {
+    if source.metadata().await?.modified()? != initial {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source last-write time changed",
+        ));
+    }
+    let staged = staged.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let initial_stage = std::fs::symlink_metadata(&staged)?;
+        if !ordinary(&initial_stage) || !initial_stage.is_file() {
+            return Err(invalid("staging must be a regular file"));
+        }
+        check_storage_profile(&initial_stage)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&staged)?;
+        let (fs, _) = volume_from_handle(&file)?;
+        const NTFS: &[u16] = &[78, 84, 70, 83];
+        if fs != NTFS {
+            return Ok(());
+        }
+        file.set_times(std::fs::FileTimes::new().set_modified(initial))?;
+        file.sync_all()?;
+        drop(file);
+        let readback = std::fs::symlink_metadata(&staged)?;
+        if !ordinary(&readback) || !readback.is_file() || readback.modified()? != initial {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NTFS staging last-write time did not match",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn changed_source_time_prevents_staged_timestamp_update() {
+    use std::time::{Duration, SystemTime};
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("source.txt");
+    let staged = d.path().join("stage.txt");
+    std::fs::write(&source, b"same bytes").unwrap();
+    std::fs::write(&staged, b"same bytes").unwrap();
+    let stage_before = std::fs::metadata(&staged).unwrap().modified().unwrap();
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .unwrap();
+    let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_001_001);
+    writable.set_modified(stamp).unwrap();
+    drop(writable);
+    let source_handle = fs::File::open(&source).await.unwrap();
+    let initial = source_handle.metadata().await.unwrap().modified().unwrap();
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .unwrap();
+    writable
+        .set_modified(stamp + Duration::from_secs(10))
+        .unwrap();
+    drop(writable);
+    let result = preserve_ntfs_write_time(&source_handle, &staged, initial)
+        .await
+        .unwrap_err();
+    assert_eq!(result.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        std::fs::metadata(staged).unwrap().modified().unwrap(),
+        stage_before
+    );
 }
 
 async fn local_path(path: &Path) -> io::Result<PathBuf> {
@@ -361,6 +565,7 @@ async fn plan(queue: Queue) -> io::Result<Plan> {
                 ));
             }
             if m.is_dir() {
+                check_storage_profile(&m)?;
                 check_streams(&path).await?;
             }
             for root in &roots {
@@ -417,11 +622,13 @@ async fn create_dir(j: &Job, args: &Args) -> io::Result<&'static str> {
         .parent()
         .ok_or_else(|| invalid("missing destination parent"))?;
     local_path(parent).await?;
+    check_storage_profile(&fs::symlink_metadata(parent).await?)?;
     match fs::create_dir(&j.target).await {
         Ok(()) => Ok("created-directory"),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let m = fs::symlink_metadata(&j.target).await?;
             if m.is_dir() && ordinary(&m) {
+                check_storage_profile(&m)?;
                 Ok("existing-directory")
             } else {
                 Err(e)
@@ -449,10 +656,12 @@ async fn hash(
     event: (bool, usize, u8, &'static str),
 ) -> io::Result<(u64, blake3::Hash)> {
     let m = fs::symlink_metadata(path).await?;
+    check_storage_profile(&m)?;
     if !ordinary(&m) || !m.is_file() {
         return Err(invalid("cannot verify a link or non-file"));
     }
     let mut f = fs::File::open(path).await?;
+    check_storage_profile(&f.metadata().await?)?;
     let mut phase = progress::Phase::start(event.0, event.1, event.2, event.3, Some(m.len()));
     let mut h = blake3::Hasher::new();
     let mut bytes = 0;
@@ -484,7 +693,9 @@ async fn transfer(
         .parent()
         .ok_or_else(|| invalid("missing destination directory"))?;
     local_path(root).await?;
+    check_storage_profile(&fs::symlink_metadata(root).await?)?;
     local_path(&j.source).await?;
+    check_storage_profile(&fs::symlink_metadata(&j.source).await?)?;
     check_streams(&j.source).await?;
     match fs::symlink_metadata(&j.target).await {
         Ok(_) if a.accept_verified_existing => {
@@ -520,13 +731,18 @@ async fn transfer(
     .await
     .map_err(io::Error::other)??;
     let mut target = fs::File::from_std(file);
+    check_storage_profile(&target.metadata().await?)?;
     let mut source = fs::File::open(&j.source).await?;
+    let source_meta = source.metadata().await?;
+    check_storage_profile(&source_meta)?;
+    #[cfg(windows)]
+    let initial_write_time = source_meta.modified()?;
     let mut phase = progress::Phase::start(
         a.progress_json,
         id,
         attempt,
         "copy",
-        Some(source.metadata().await?.len()),
+        Some(source_meta.len()),
     );
     let mut h = blake3::Hasher::new();
     let mut bytes = 0;
@@ -547,6 +763,28 @@ async fn transfer(
     drop(target);
     phase.finish(bytes);
     let expected = (bytes, h.finalize());
+    verify_and_commit(
+        tmp,
+        j,
+        expected,
+        pause,
+        (a.progress_json, id, attempt),
+        #[cfg(windows)]
+        (&source, initial_write_time),
+    )
+    .await?;
+    Ok((expected.0, expected.1, "copied"))
+}
+
+async fn verify_and_commit(
+    tmp: tempfile::TempPath,
+    j: &Job,
+    expected: (u64, blake3::Hash),
+    pause: Option<&Path>,
+    events: (bool, usize, u8),
+    #[cfg(windows)] ntfs_time: (&fs::File, std::time::SystemTime),
+) -> io::Result<()> {
+    let event = |phase| (events.0, events.1, events.2, phase);
     if expected != hash(&tmp, pause, event("verify-staged")).await?
         || expected != hash(&j.source, pause, event("verify-source")).await?
     {
@@ -555,14 +793,22 @@ async fn transfer(
             "verification failed or source changed",
         ));
     }
+    let root = j
+        .target
+        .parent()
+        .ok_or_else(|| invalid("missing destination directory"))?;
     local_path(root).await?;
+    check_storage_profile(&fs::symlink_metadata(root).await?)?;
+    check_storage_profile(&fs::symlink_metadata(&j.source).await?)?;
     check_streams(&j.source).await?;
+    #[cfg(windows)]
+    preserve_ntfs_write_time(ntfs_time.0, &tmp, ntfs_time.1).await?;
     let dest = j.target.clone();
     tokio::task::spawn_blocking(move || tmp.persist_noclobber(dest))
         .await
         .map_err(io::Error::other)?
         .map_err(|err| err.error)?;
-    Ok((expected.0, expected.1, "copied"))
+    Ok(())
 }
 async fn run(id: usize, job: Job, args: Arc<Args>) -> Row {
     if args.progress_json {

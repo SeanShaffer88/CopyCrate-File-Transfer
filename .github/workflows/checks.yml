@@ -15,3 +15,9 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
+      - name: Check optional Windows desktop front end
+        if: runner.os == 'Windows'
+        run: cargo +stable clippy --locked --all-targets --features desktop -- -D warnings
+      - name: Verify Windows desktop controller
+        if: runner.os == 'Windows'
+        run: cargo +stable test --locked --features desktop

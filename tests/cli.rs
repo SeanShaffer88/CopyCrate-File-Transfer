@@ -400,3 +400,216 @@ fn progress_scan_error_is_machine_readable() {
     assert_eq!(events.last().unwrap()["event"], "fatal");
     assert!(o.stdout.is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn preserves_exact_ntfs_write_time_without_touching_existing_file() {
+    use std::time::{Duration, SystemTime};
+    let f = Fixture::new();
+    let source_stamp = SystemTime::UNIX_EPOCH + Duration::new(1_234_567_001, 123_456_700);
+    let existing_stamp = source_stamp + Duration::from_secs(23);
+    let set = |p: &std::path::Path, time| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    set(&f.source, source_stamp);
+    let [existing, new] = f.targets();
+    fs::write(&existing, b"source bytes").unwrap();
+    set(&existing, existing_stamp);
+    let result = f.call(&["--accept-verified-existing"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert_eq!(
+        fs::metadata(&new).unwrap().modified().unwrap(),
+        source_stamp
+    );
+    assert_eq!(
+        fs::metadata(&existing).unwrap().modified().unwrap(),
+        existing_stamp
+    );
+    assert_eq!(report(&result)[0]["status"], "verified-existing");
+    assert_eq!(report(&result)[1]["status"], "copied");
+    assert_eq!(fs::read(&new).unwrap(), b"source bytes");
+}
+#[cfg(windows)]
+#[test]
+fn locked_occupied_target_remains_untouched() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new();
+    let [existing, new] = f.targets();
+    fs::write(&existing, b"locked original").unwrap();
+    let before = fs::metadata(&existing).unwrap().modified().unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&existing)
+        .unwrap();
+    let res = f.call(&["--retries", "0"]);
+    drop(lock);
+    assert_eq!(res.status.code(), Some(1));
+    assert_eq!(report(&res)[0]["status"], "failed");
+    assert_eq!(report(&res)[1]["status"], "copied");
+    assert_eq!(fs::read(existing).unwrap(), b"locked original");
+    assert_eq!(fs::read(new).unwrap(), b"source bytes");
+    assert_eq!(
+        fs::metadata(f.targets()[0].clone())
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before
+    );
+}
+#[cfg(windows)]
+#[test]
+fn hardlink_source_makes_independent_destination_bytes() {
+    let f = Fixture::new();
+    let alias = f.source.with_file_name("alias.txt");
+    fs::hard_link(&f.source, &alias).unwrap();
+    fs::write(
+        &f.queue,
+        serde_json::to_vec(&json!({"files":[alias],"destinations":[f.dest]})).unwrap(),
+    )
+    .unwrap();
+    assert!(f.call(&[]).status.success());
+    let copied = f.dest.join("alias.txt");
+    assert_eq!(fs::read(&copied).unwrap(), b"source bytes");
+    fs::write(copied, b"only destination changed").unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"source bytes");
+    assert_eq!(fs::read(&f.source).unwrap(), b"source bytes");
+}
+#[cfg(windows)]
+#[test]
+fn junction_target_is_refused_before_writing() {
+    let f = Fixture::new();
+    let junction = f.source.with_file_name("junction");
+    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+    let ps = format!(
+        "New-Item -ErrorAction Stop -ItemType Junction -Path {} -Target {} | Out-Null",
+        quote(&junction),
+        quote(&f.dest)
+    );
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(ps)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::write(
+        &f.queue,
+        serde_json::to_vec(&json!({"files":[f.source],"destinations":[junction]})).unwrap(),
+    )
+    .unwrap();
+    let r = f.call(&[]);
+    fs::remove_dir(junction).unwrap();
+    assert_eq!(r.status.code(), Some(2));
+    assert_eq!(fs::read_dir(&f.dest).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+fn set_fixture_storage(path: &std::path::Path, code: u32, attribute: u32, label: &str) {
+    use std::{
+        ffi::c_void,
+        os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        },
+        ptr,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            file: *mut c_void,
+            code: u32,
+            input: *mut c_void,
+            len: u32,
+            output: *mut c_void,
+            result_len: u32,
+            out_bytes: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    let source = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(0x0200_0000)
+        .open(path)
+        .unwrap();
+    let mut compression_format = 1u16;
+    let (input, input_len) = if label == "compressed" {
+        ((&raw mut compression_format).cast::<c_void>(), 2)
+    } else {
+        (ptr::null_mut(), 0)
+    };
+    let mut out_bytes = 0;
+    // Synchronous kernel control with a live local fixture handle and a
+    // two-byte compression-format argument only for FSCTL_SET_COMPRESSION.
+    let ok = unsafe {
+        DeviceIoControl(
+            source.as_raw_handle(),
+            code,
+            input,
+            input_len,
+            ptr::null_mut(),
+            0,
+            &mut out_bytes,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        ok,
+        0,
+        "could not prepare {label} fixture: {}",
+        std::io::Error::last_os_error()
+    );
+    drop(source);
+    assert_ne!(fs::metadata(path).unwrap().file_attributes() & attribute, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_real_sparse_and_compressed_ntfs_sources() {
+    for (code, attribute, label) in [(0x900c4, 0x0200, "sparse"), (0x9c040, 0x0800, "compressed")] {
+        let f = Fixture::new();
+        set_fixture_storage(&f.source, code, attribute, label);
+        let res = f.call(&[]);
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        assert!(report(&res)[0]["error"].as_str().unwrap().contains(label));
+        assert!(f.targets().iter().all(|p| !p.exists()));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_nested_compressed_source_before_creating_any_destination() {
+    let f = Fixture::new();
+    let tree = f.source.with_file_name("tree");
+    let nested = tree.join("empty");
+    fs::create_dir_all(&nested).unwrap();
+    set_fixture_storage(&nested, 0x9c040, 0x0800, "compressed");
+    fs::write(
+        &f.queue,
+        serde_json::to_vec(&json!({"files":[tree],"destinations":[f.dest,f.dest2]})).unwrap(),
+    )
+    .unwrap();
+    let res = f.call(&[]);
+    assert_eq!(res.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("compressed"));
+    assert_eq!(fs::read_dir(&f.dest).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&f.dest2).unwrap().count(), 0);
+}
