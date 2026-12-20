@@ -1571,3 +1571,15 @@ fn desktop_queue_exclusions_are_persistent_and_bind_recovery_to_a_fresh_plan() {
     assert_eq!(fs::read(blocked).unwrap(), b"keep");
     assert!(!target.join("omit.tmp").exists());
 }
+
+#[test]
+fn move_is_not_a_copy_only_beta_command() {
+    let f = Fixture::new();
+    let before = fs::read(&f.source).unwrap();
+    let [a, b] = f.targets();
+    for option in ["--move", "--audit-move", "--overwrite"] {
+        assert_eq!(f.call(&[option]).status.code(), Some(2));
+        assert!(!a.exists() && !b.exists());
+        assert_eq!(fs::read(&f.source).unwrap(), before);
+    }
+}

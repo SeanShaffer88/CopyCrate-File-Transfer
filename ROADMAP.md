@@ -1,13 +1,13 @@
-# CopyCrate roadmap
+# Fluxit roadmap
 
-## Current source build
+## Copy-only beta
 
-Bounded concurrent Tokio file I/O; explicit file and directory queues edited before launch; independent destinations; same-process cooperative pause and resume; transient retries; content verification and no-clobber commit; verified rerun of finished files; JSON, CSV and HTML reports.
+Bounded concurrent Tokio file I/O; explicit file and directory queues edited before launch; independent destinations; same-process cooperative pause and resume; transient retries; content verification and no-clobber commit; verified rerun of finished files; JSON, CSV and HTML reports. The desktop supports queue files, conflict preview, cooperative Stop, exclusions and failed-item retries.
 
 ## Remaining product work
 
-1. Add exclusion rules and saved favorites. Keep path and metadata policies conservative.
-2. Add a desktop queue editor and controls for changing waiting rows, examining per-destination errors, choosing skip/retry, prioritizing, scheduling, controlling bandwidth, and showing progress and ETA. Add recovery journal and byte-level resume only after interruption and source-change tests.
+1. Add saved favorites and richer exclusion presets. Keep path and metadata policies conservative.
+2. Expand the existing desktop queue with prioritization, scheduling, bandwidth controls and ETA. Leave ordering fixed during an active run unless separately verified. Add recovery journal and byte-level resume only after interruption and source-change tests.
 3. Add an opt-in Windows Explorer entry with easy removal and without replacing Explorer defaults. Add signed behavior tests in an isolated Windows 11 environment before suggesting production use; signing is not assumed available.
 4. Qualify atomic replacement, safe move, ACLs and Windows alternate streams independently. Keep copy-only and refuse unsupported paths by default until those tests pass.
 5. Benchmark portable Tokio first. Tokio's filesystem API offloads blocking filesystem operations; it is not asynchronous kernel disk submission. Measure large files, many small files, slow drives, contention, and mixed-size/Unicode sets with an equal integrity policy. Include wall time, throughput, CPU, memory, and destination integrity; distinguish warm/cold cache, verification time, recovery, and comparisons with Windows Robocopy, CopyFile2, and TeraCopy. Test NTFS and ReFS separately. No speed superiority has been measured.
