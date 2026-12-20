@@ -1583,3 +1583,139 @@ fn move_is_not_a_copy_only_beta_command() {
         assert_eq!(fs::read(&f.source).unwrap(), before);
     }
 }
+
+#[test]
+fn keep_both_reserves_queued_names_and_retries_the_recorded_alternate() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let f = Fixture::new();
+    let source = f._dir.path().join("report.txt");
+    let sibling = f._dir.path().join("report (Fluxit 1).txt");
+    fs::write(&source, b"new").unwrap();
+    fs::write(&sibling, b"queued sibling").unwrap();
+    fs::write(
+        &f.queue,
+        serde_json::to_vec(&json!({"files":[source,sibling],"destinations":[f.dest]})).unwrap(),
+    )
+    .unwrap();
+    let original = f.dest.join("report.txt");
+    let numbered = f.dest.join("report (Fluxit 1).txt");
+    let chosen = f.dest.join("report (Fluxit 2).txt");
+    fs::write(&original, b"old").unwrap();
+    let o = f.call(&["--preview", "--keep-both"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let planned = report(&o);
+    assert!(
+        planned[0]["requested_target"]
+            .as_str()
+            .unwrap()
+            .ends_with("report.txt")
+    );
+    assert!(
+        planned[0]["target"]
+            .as_str()
+            .unwrap()
+            .ends_with("report (Fluxit 2).txt")
+    );
+    assert!(planned[1]["requested_target"].is_null());
+    assert!(!numbered.exists() && !chosen.exists());
+
+    let pause = f._dir.path().join("pause");
+    fs::write(&pause, []).unwrap();
+    let mut child = f
+        .command()
+        .args([
+            "--keep-both",
+            "--progress-json",
+            "--report",
+            "retry-json",
+            "--pause-file",
+        ])
+        .arg(&pause)
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(events.read_line(&mut line).unwrap(), 0);
+        if line.contains("\"event\":\"scan-end\"") {
+            break;
+        }
+    }
+    // A late external writer claims the alternate after execution planned it.
+    fs::write(&chosen, b"late writer").unwrap();
+    fs::remove_file(&pause).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let failed = report(&o);
+    assert_eq!(failed["rows"][0]["status"], "failed");
+    assert_eq!(failed["rows"][1]["status"], "copied");
+    assert_eq!(fs::read(&chosen).unwrap(), b"late writer");
+    assert_eq!(fs::read(&original).unwrap(), b"old");
+    assert_eq!(fs::read(&numbered).unwrap(), b"queued sibling");
+
+    let prior = f._dir.path().join("prior.json");
+    let mut invalid = failed.clone();
+    invalid["rows"][0]["target"] = invalid["rows"][1]["target"].clone();
+    fs::write(&prior, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert_eq!(
+        f.command()
+            .arg("--retry-failed")
+            .arg(&prior)
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(fs::read(&chosen).unwrap(), b"late writer");
+
+    fs::write(&prior, o.stdout).unwrap();
+    fs::remove_file(&chosen).unwrap();
+    let retry = f
+        .command()
+        .args(["--report", "retry-next-json", "--retry-failed"])
+        .arg(&prior)
+        .output()
+        .unwrap();
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(report(&retry)["not_reverified"], json!([1]));
+    assert_eq!(fs::read(&chosen).unwrap(), b"new");
+    assert_eq!(fs::read(&original).unwrap(), b"old");
+    assert!(!f.dest.join("report (Fluxit 3).txt").exists());
+    fs::write(&prior, retry.stdout).unwrap();
+    let again = f
+        .command()
+        .args(["--report", "retry-next-json", "--retry-failed"])
+        .arg(&prior)
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    assert_eq!(report(&again)["not_reverified"], json!([0, 1]));
+    assert!(!f.dest.join("report (Fluxit 3).txt").exists());
+}
+
+#[test]
+fn write_limit_is_shared_across_destinations() {
+    let f = Fixture::new();
+    fs::write(&f.source, vec![0x29; 1024 * 1024]).unwrap();
+    let clock = std::time::Instant::now();
+    let result = f.call(&["--limit-mib", "1", "--workers", "2"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(clock.elapsed() >= Duration::from_millis(1850));
+    for target in f.targets() {
+        assert_eq!(fs::read(target).unwrap(), vec![0x29; 1024 * 1024]);
+    }
+}

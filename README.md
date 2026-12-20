@@ -9,6 +9,9 @@ Fluxit, formerly CopyCrate, copies files and folders without overwriting files a
 3. Select **Copy and verify**. Fluxit verifies staged file contents before it commits the copy. Existing files are not overwritten.
 4. If anything fails or you stop the job, fix the cause and select **Retry unresolved**. Previously successful items are skipped and are not verified again. To continue after closing the app, save the queue and the matching retry report, then open both when you return.
 
+
+**Keep both** is optional. It copies a conflicting ordinary file to an unused sibling name without changing the existing file. **Queued jobs** runs saved or current queues one at a time and pauses the sequence when a job needs attention. An optional write limit is shared by workers in each job.
+
 See the [desktop guide](docs/DESKTOP.md) for exact controls, limits, and build steps.
 
 ## Command line
@@ -23,6 +26,8 @@ Remove **--preview** to copy. Repeat **--source** or **--destination** as needed
     .\copycrate.exe queue.json --retry-failed first.json --report retry-next-json > next.json
 
 Keep the source list, destinations, exclusions, and their order unchanged for a retry. Use only your own trusted reports. A report can expose local paths and does not prove previously copied bytes still match. Exit 0 means the selected work succeeded, 1 means at least one row failed or stopped, and 2 means an input or setup error.
+
+Use **--keep-both** to opt in for a new job, or **--limit-mib 8** to cap its combined destination writes to about 8 MiB/s. Verify-existing mode and Keep both are separate choices. On retry, Fluxit uses the alternate filenames from the report, not a newly numbered copy.
 
 ## Limits
 

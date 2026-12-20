@@ -155,6 +155,7 @@ async fn proof(fixture: &Path, fault: Fault) -> io::Result<()> {
         &Job {
             source: input,
             target: final_path,
+            requested_target: None,
         },
         expected,
         Control::default(),

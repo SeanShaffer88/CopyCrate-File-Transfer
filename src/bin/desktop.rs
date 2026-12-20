@@ -2,7 +2,10 @@
 mod win {
     use copycrate::TRANSFER_STOPPED;
     use copycrate::exclude::Exclusions;
-    use copycrate::queue::{Queue, document};
+    use copycrate::presets::{
+        Entry as SavedPreset, Kind as PresetKind, Library as PresetLibrary, Preset,
+    };
+    use copycrate::queue::{Queue, check_entry_limit, document};
     use eframe::egui;
     use serde::Deserialize;
     use std::sync::Arc;
@@ -33,6 +36,7 @@ mod win {
         files: Option<u32>,
         directories: Option<u32>,
         excluded: Option<usize>,
+        requested_target: Option<PathBuf>,
         selected: Option<usize>,
         skipped_not_reverified: Option<usize>,
     }
@@ -55,7 +59,13 @@ mod win {
         Continue(Arc<Vec<u8>>),
     }
 
-    fn start(queue: Queue, preview: bool, mode: ReportMode) -> std::io::Result<Running> {
+    fn start(
+        queue: Queue,
+        preview: bool,
+        mode: ReportMode,
+        keep_both: bool,
+        limit: u32,
+    ) -> std::io::Result<Running> {
         let exe = std::env::current_exe()?.with_file_name("copycrate.exe");
         if !exe.is_file() {
             return Err(std::io::Error::new(
@@ -70,6 +80,12 @@ mod win {
         fs::write(&manifest, serde_json::to_vec(&queue)?)?;
         let mut command = Command::new(exe);
         command.arg(manifest).arg("--progress-json");
+        if keep_both && !matches!(&mode, ReportMode::Continue(_)) {
+            command.arg("--keep-both");
+        }
+        if limit > 0 && !preview {
+            command.arg("--limit-mib").arg(limit.to_string());
+        }
         if preview {
             command.arg("--preview");
         } else {
@@ -182,6 +198,7 @@ mod win {
         excluded: usize,
         conflicts: usize,
         blocked: usize,
+        renamed: usize,
         details: Vec<PreviewIssue>,
         invalid: bool,
     }
@@ -206,6 +223,10 @@ mod win {
                     match e.status.as_deref() {
                         Some("preview-would-copy" | "preview-would-copy-after-parent") => {
                             self.copies += 1;
+                            if e.requested_target.is_some() {
+                                self.renamed += 1;
+                                self.remember_issue(e, "Keep both: use this alternate name");
+                            }
                         }
                         Some(
                             "preview-would-create-directory" | "preview-would-create-after-parent",
@@ -213,11 +234,11 @@ mod win {
                         Some("preview-existing-directory") => self.existing_folders += 1,
                         Some("preview-conflict") => {
                             self.conflicts += 1;
-                            self.remember_issue(e);
+                            self.remember_issue(e, "Check the source and destination.");
                         }
                         Some("preview-blocked") => {
                             self.blocked += 1;
-                            self.remember_issue(e);
+                            self.remember_issue(e, "Check the source and destination.");
                         }
                         _ => self.invalid = true,
                     }
@@ -225,7 +246,7 @@ mod win {
                 _ => self.invalid = true,
             }
         }
-        fn remember_issue(&mut self, e: &Event) {
+        fn remember_issue(&mut self, e: &Event, fallback: &str) {
             if self.details.len() == MAX_PREVIEW_DETAILS {
                 return;
             }
@@ -236,12 +257,7 @@ mod win {
             let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
             self.details.push(PreviewIssue {
                 target: bounded_preview_text(path, 500),
-                reason: bounded_preview_text(
-                    e.error
-                        .as_deref()
-                        .unwrap_or("Check the source and destination."),
-                    300,
-                ),
+                reason: bounded_preview_text(e.error.as_deref().unwrap_or(fallback), 300),
             });
         }
         fn complete(&self, code: i32) -> bool {
@@ -250,12 +266,29 @@ mod win {
                 && code == i32::from(self.conflicts > 0 || self.blocked > 0)
         }
     }
+    #[derive(Clone)]
+    struct PendingJob {
+        name: String,
+        queue: Queue,
+        keep_both: bool,
+        limit_mib: u32,
+    }
+
+    const MAX_PENDING_JOBS: usize = 24;
+
     #[derive(Default)]
     struct Model {
+        pending_jobs: Vec<PendingJob>,
+        jobs_open: bool,
+        sequence_on: bool,
+        active_job: Option<String>,
+        jobs_message: Option<String>,
         files: Vec<PathBuf>,
         dests: Vec<PathBuf>,
         exclude_names: Vec<String>,
         exclusion_input: String,
+        keep_both: bool,
+        limit_mib: u32,
         excluded: usize,
         run: Option<Running>,
         rows: BTreeMap<usize, Row>,
@@ -270,13 +303,311 @@ mod win {
         preview_details_open: bool,
         queue_message: Option<String>,
         queue_folder: Option<PathBuf>,
+        presets_open: bool,
+        preset_name: String,
+        saved_presets: Option<Vec<SavedPreset>>,
         recovery_report: Option<Arc<Vec<u8>>>,
         attempted_summary: Option<(usize, usize)>,
         stopped: bool,
     }
     impl Model {
+        fn enqueue(&mut self, name: String, queue: Queue) {
+            self.jobs_message = if self.pending_jobs.len() >= MAX_PENDING_JOBS {
+                Some("The list is full. Remove or run a pending job first.".into())
+            } else if queue.files.is_empty() || queue.destinations.is_empty() {
+                Some("A job needs at least one source and one destination.".into())
+            } else if let Err(error) = check_entry_limit(&queue) {
+                Some(format!("Cannot queue this job: {error}"))
+            } else {
+                self.pending_jobs.push(PendingJob {
+                    name,
+                    queue,
+                    keep_both: self.keep_both,
+                    limit_mib: self.limit_mib,
+                });
+                Some("Added a pending job. It will not start until you run the list.".into())
+            };
+        }
+
+        fn start_next_job(&mut self) {
+            if self.run.is_some() {
+                return;
+            }
+            let Some(job) = self.pending_jobs.first().cloned() else {
+                self.sequence_on = false;
+                self.jobs_message = Some("All queued jobs finished.".into());
+                return;
+            };
+            let options = (self.keep_both, self.limit_mib);
+            (self.keep_both, self.limit_mib) = (job.keep_both, job.limit_mib);
+            self.launch(job.queue.clone(), false);
+            if self.run.is_none() {
+                (self.keep_both, self.limit_mib) = options;
+                self.sequence_on = false;
+                self.jobs_message = Some("The next job did not start. It is still pending.".into());
+                return;
+            }
+            self.files = job.queue.files;
+            self.dests = job.queue.destinations;
+            self.exclude_names = job.queue.exclude_names;
+            self.exclusion_input.clear();
+            self.pending_jobs.remove(0);
+            self.active_job = Some(job.name);
+            self.jobs_message = None;
+        }
+
+        fn finish_queued_job(&mut self, succeeded: bool) {
+            if self.active_job.take().is_none() {
+                return;
+            }
+            if !succeeded || !self.sequence_on {
+                self.sequence_on = false;
+                self.jobs_message =
+                    Some("The sequence is paused. Review the last job before continuing.".into());
+            } else {
+                self.start_next_job();
+            }
+        }
+
+        fn jobs_dialog(&mut self, ctx: &egui::Context) {
+            let modal = egui::Modal::new(egui::Id::new("pending-jobs")).show(ctx, |ui| {
+                ui.set_width(465.0);
+                ui.heading("Queued jobs");
+                ui.label(
+                    "One job at a time. Stops and jobs that need attention pause the sequence.",
+                );
+                if let Some(name) = &self.active_job {
+                    ui.label(format!("Running: {name}"));
+                }
+                ui.label(
+                    "Pending jobs are kept until you close Fluxit. Save important queues as files.",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Add saved queue to jobs").clicked()
+                        && let Some(path) = self.queue_dialog("Add saved queue to jobs").pick_file()
+                    {
+                        match document::read(&path) {
+                            Ok(queue) => {
+                                let label = path
+                                    .file_stem()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Saved queue");
+                                self.enqueue(bounded_preview_text(label, 60), queue);
+                            }
+                            Err(err) => {
+                                self.jobs_message = Some(format!("Cannot add saved queue: {err}"))
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.run.is_none(),
+                            egui::Button::new("Add current queue to jobs"),
+                        )
+                        .clicked()
+                    {
+                        self.enqueue("Current queue".into(), self.queue());
+                    }
+                });
+                let mut edit = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("pending-job-list")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for (i, job) in self.pending_jobs.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(format!(
+                                        "{}: {} | {} source(s), {} destination(s)",
+                                        i + 1,
+                                        job.name,
+                                        job.queue.files.len(),
+                                        job.queue.destinations.len()
+                                    ));
+                                    if ui
+                                        .add_enabled(i > 0, egui::Button::new("Earlier"))
+                                        .clicked()
+                                    {
+                                        edit = Some((i, Some(i - 1)));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            i + 1 < self.pending_jobs.len(),
+                                            egui::Button::new("Later"),
+                                        )
+                                        .clicked()
+                                    {
+                                        edit = Some((i, Some(i + 1)));
+                                    }
+                                    if ui.button("Remove pending job").clicked() {
+                                        edit = Some((i, None));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                if let Some((from, to)) = edit {
+                    if let Some(to) = to {
+                        self.pending_jobs.swap(from, to);
+                    } else {
+                        self.pending_jobs.remove(from);
+                    }
+                }
+                if let Some(message) = &self.jobs_message {
+                    ui.label(message);
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.run.is_none() && !self.pending_jobs.is_empty(),
+                            egui::Button::new("Run queued jobs"),
+                        )
+                        .clicked()
+                    {
+                        self.sequence_on = true;
+                        self.start_next_job();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.sequence_on && self.active_job.is_some(),
+                            egui::Button::new("Pause after this job"),
+                        )
+                        .clicked()
+                    {
+                        self.sequence_on = false;
+                        self.jobs_message = Some("The sequence will pause after this job.".into());
+                    }
+                    ui.button("Close queued jobs").clicked()
+                })
+                .inner
+            });
+            if modal.inner || modal.should_close() {
+                self.jobs_open = false;
+            }
+        }
+
+        fn refresh_presets(&mut self) {
+            match PresetLibrary::beside_executable().and_then(|library| library.list()) {
+                Ok(entries) => self.saved_presets = Some(entries),
+                Err(error) => {
+                    self.saved_presets = Some(Vec::new());
+                    self.queue_message = Some(format!("Cannot read saved presets: {error}"));
+                }
+            }
+        }
+
+        fn save_preset(&mut self, preset: Preset) {
+            match PresetLibrary::beside_executable()
+                .and_then(|library| library.save(&self.preset_name, preset))
+            {
+                Ok(()) => {
+                    self.preset_name.clear();
+                    self.queue_message = Some("Saved in FluxitPresets beside the app.".into());
+                    self.refresh_presets();
+                }
+                Err(error) => self.queue_message = Some(format!("Cannot save preset: {error}")),
+            }
+        }
+
+        fn apply_preset(&mut self, preset: Preset) -> Result<&'static str, &'static str> {
+            if self.run.is_some() {
+                return Err("stop or finish the current operation before changing the queue");
+            }
+            let mut queue = self.queue();
+            let message = match preset {
+                Preset::Destinations(paths) => {
+                    queue.destinations.clear();
+                    unique(&mut queue.destinations, paths);
+                    if queue.files.len().saturating_add(queue.destinations.len()) > 1000
+                        || check_entry_limit(&queue).is_err()
+                    {
+                        return Err("those destinations exceed the queue limit");
+                    }
+                    "Replaced the queue destinations. Preview before copying."
+                }
+                Preset::Exclusions(patterns) => {
+                    queue.exclude_names = patterns;
+                    "Replaced the queue exclusions. Preview before copying."
+                }
+            };
+            self.dests = queue.destinations;
+            self.exclude_names = queue.exclude_names;
+            self.exclusion_input.clear();
+            self.queue_edited();
+            Ok(message)
+        }
+
+        fn load_preset(&mut self, entry: &SavedPreset) {
+            self.queue_message = Some(
+                match PresetLibrary::beside_executable().and_then(|library| library.load(entry)) {
+                    Ok(preset) => match self.apply_preset(preset) {
+                        Ok(message) => message.into(),
+                        Err(error) => format!("Cannot apply preset: {error}"),
+                    },
+                    Err(error) => format!("Cannot read preset: {error}"),
+                },
+            );
+        }
+
+        fn preset_dialog(&mut self, ctx: &egui::Context) {
+            let dialog = egui::Modal::new(egui::Id::new("saved-presets-dialog")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.heading("Favorites and presets");
+                ui.label("Save destinations or exclusions only. Using a saved item replaces that part of this queue.");
+                ui.horizontal(|ui| {
+                    let label = ui.label("Preset name");
+                    ui.add(egui::TextEdit::singleline(&mut self.preset_name)
+                        .char_limit(64).desired_width(190.0)).labelled_by(label.id);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let named = !self.preset_name.trim().is_empty();
+                    if ui.add_enabled(named && !self.dests.is_empty(), egui::Button::new("Save destination favorite")).clicked() {
+                        self.save_preset(Preset::Destinations(self.dests.clone()));
+                    }
+                    if ui.add_enabled(named && !self.exclude_names.is_empty(), egui::Button::new("Save exclusion preset")).clicked() {
+                        self.save_preset(Preset::Exclusions(self.exclude_names.clone()));
+                    }
+                });
+                let mut load = None;
+                let entries = self.saved_presets.as_deref().unwrap_or_default();
+                if entries.is_empty() {
+                    ui.label("No saved favorites or presets.");
+                } else {
+                    egui::ScrollArea::vertical().id_salt("saved_presets").max_height(132.0).show(ui, |ui| {
+                        for (i, entry) in entries.iter().enumerate() {
+                            let action = match entry.kind {
+                                PresetKind::Destinations => "Use destinations",
+                                PresetKind::Exclusions => "Use exclusions",
+                            };
+                            if ui.push_id(i, |ui| ui.button(format!("{action}: {}", entry.name))).inner.clicked() {
+                                load = Some(entry.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(entry) = load {
+                    self.load_preset(&entry);
+                }
+                if let Some(message) = &self.queue_message {
+                    ui.label(message);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh saved items").clicked() {
+                        self.refresh_presets();
+                    }
+                    ui.button("Close favorites and presets").clicked()
+                }).inner
+            });
+            if dialog.inner || dialog.should_close() {
+                self.presets_open = false;
+            }
+        }
+
         fn accept_queue(&mut self, queue: Queue, path: &Path) {
             *self = Self {
+                pending_jobs: std::mem::take(&mut self.pending_jobs),
                 files: queue.files,
                 dests: queue.destinations,
                 exclude_names: queue.exclude_names,
@@ -375,7 +706,7 @@ mod win {
                 return;
             }
             self.invalidate_preview();
-            match start(self.queue(), true, ReportMode::None) {
+            match start(self.queue(), true, ReportMode::None, self.keep_both, 0) {
                 Ok(run) => {
                     self.run = Some(run);
                     self.preview = Some(PreviewSummary::default());
@@ -437,7 +768,7 @@ mod win {
             }
             self.invalidate_preview();
             let keep_report = matches!(&mode, ReportMode::Continue(_));
-            match start(queue, false, mode) {
+            match start(queue, false, mode, self.keep_both && !retry, self.limit_mib) {
                 Ok(r) => {
                     if !keep_report {
                         self.recovery_report = None;
@@ -539,6 +870,11 @@ mod win {
                     self.queue_message = Some(format!("Cannot keep retry report: {err}"))
                 }
                 Notice::Exit(code) => {
+                    let finished = matches!(&code, Ok(0))
+                        && !self.stopped
+                        && self.run.as_ref().is_some_and(|run| !run.stop_requested)
+                        && self.recovery_report.is_some()
+                        && self.error.is_none();
                     self.run = None;
                     if let Some(id) = self.retrying.take()
                         && matches!(code, Ok(0))
@@ -556,6 +892,7 @@ mod win {
                     if let Err(err) = code {
                         self.error = Some(err);
                     }
+                    self.finish_queued_job(finished);
                 }
             }
         }
@@ -576,7 +913,8 @@ mod win {
             };
             if !source.is_file() || source.file_name() != target.file_name() {
                 self.error = Some(
-                    "Review this item's source and destination, then start a new queue.".into(),
+                    "For an alternate filename, use Retry unresolved to keep the recorded name."
+                        .into(),
                 );
                 return;
             }
@@ -641,7 +979,9 @@ mod win {
                         if button.clicked() {
                             remove = Some(i);
                         }
-                        ui.label(path.display().to_string());
+                        let label = path.display().to_string();
+                        ui.add(egui::Label::new(&label).truncate())
+                            .on_hover_text(&label);
                     });
                 }
                 if let Some(i) = remove {
@@ -725,6 +1065,14 @@ mod win {
                 if let Some(error) = &self.error {
                     ui.label(error);
                 }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(format!("Queued jobs ({})", self.pending_jobs.len())).clicked() {
+                        self.jobs_open = true;
+                    }
+                    if let Some(message) = &self.jobs_message {
+                        ui.label(message);
+                    }
+                });
                 ui.separator();
                 ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
@@ -791,6 +1139,11 @@ mod win {
                     if removed {
                         self.queue_edited();
                     }
+                    if ui.button("Favorites and presets").clicked() {
+                        self.presets_open = true;
+                        self.queue_message = None;
+                        self.refresh_presets();
+                    }
                     let heading = format!("Exclusions ({})", self.exclude_names.len());
                     ui.collapsing(heading, |ui| {
                         ui.label("Skip matching names inside folders. Explicit source selections stay included.");
@@ -818,6 +1171,13 @@ mod win {
                             self.queue_edited();
                         }
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut self.keep_both, "Keep both files on name conflicts").changed() {
+                            self.invalidate_preview();
+                        }
+                        let cap = ui.label("Write limit (MiB/s, 0 = none)");
+                        ui.add(egui::DragValue::new(&mut self.limit_mib).range(0..=10_000)).labelled_by(cap.id);
+                    });
                     ui.horizontal(|ui| {
                         let ready = !self.files.is_empty() && !self.dests.is_empty();
                         if ui.add_enabled(ready, egui::Button::new("Preview transfer")).clicked() {
@@ -843,9 +1203,14 @@ mod win {
                             ui.label(format!("Excluded source entries: {}", p.excluded));
                         }
                         ui.label("Paths can change after preview. Copy checks the queue again.");
-                        let issue_count = p.conflicts + p.blocked;
+                        if p.renamed > 0 {
+                            ui.label(format!("Keep both: {} alternate names selected in this preview.", p.renamed));
+                        }
+                        let issue_count = p.conflicts + p.blocked + p.renamed;
                         if issue_count > 0 {
-                            let toggle = if self.preview_details_open {
+                            let toggle = if p.renamed > 0 {
+                                if self.preview_details_open { "Hide preview details" } else { "Show preview details" }
+                            } else if self.preview_details_open {
                                 "Hide conflicts and blocked items"
                             } else {
                                 "Show conflicts and blocked items"
@@ -921,6 +1286,12 @@ mod win {
                     self.retry_one(id);
                 }
             });
+            if self.presets_open && !running {
+                self.preset_dialog(ctx);
+            }
+            if self.jobs_open {
+                self.jobs_dialog(ctx);
+            }
         }
     }
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1047,6 +1418,79 @@ mod win {
             assert_eq!(preview.details[0].target, r"C:\Fixture\file-0.txt");
             assert_eq!(preview.details[0].reason, "Destination file already exists");
             assert_eq!(bounded_preview_text("1234", 3), "123...");
+        }
+
+        #[test]
+        fn presets_change_only_the_requested_dimension_and_invalidate_stale_preview() {
+            let source = PathBuf::from(r"C:\fixture\source");
+            let old = PathBuf::from(r"C:\fixture\old");
+            let new = PathBuf::from(r"C:\fixture\new");
+            let mut model = Model {
+                files: vec![source.clone()],
+                dests: vec![old],
+                exclude_names: vec!["*.old".into()],
+                preview: Some(PreviewSummary::default()),
+                recovery_report: Some(Arc::new(vec![1])),
+                ..Model::default()
+            };
+            model
+                .apply_preset(Preset::Destinations(vec![new.clone(), new.clone()]))
+                .unwrap();
+            assert_eq!(model.files, vec![source.clone()]);
+            assert_eq!(model.dests, vec![new.clone()]);
+            assert_eq!(model.exclude_names, ["*.old"]);
+            assert!(model.preview.is_none() && model.recovery_report.is_none());
+            model
+                .apply_preset(Preset::Exclusions(vec!["*.tmp".into()]))
+                .unwrap();
+            assert_eq!(model.files, vec![source]);
+            assert_eq!(model.dests, vec![new]);
+            assert_eq!(model.exclude_names, ["*.tmp"]);
+        }
+
+        #[test]
+        fn a_failed_sequenced_job_does_not_consume_the_next_snapshot() {
+            let queue = Queue {
+                files: vec![PathBuf::from(r"C:\fixture\source.txt")],
+                destinations: vec![PathBuf::from(r"C:\fixture\dest")],
+                exclude_names: vec!["*.tmp".into()],
+            };
+            let mut model = Model {
+                keep_both: true,
+                limit_mib: 8,
+                active_job: Some("Active".into()),
+                sequence_on: true,
+                ..Model::default()
+            };
+            model.enqueue("Next".into(), queue.clone());
+            model.keep_both = false;
+            model.limit_mib = 0;
+            model.finish_queued_job(false);
+            assert!(!model.sequence_on);
+            assert!(model.active_job.is_none());
+            assert_eq!(model.pending_jobs.len(), 1);
+            assert_eq!(model.pending_jobs[0].queue, queue);
+            assert!(model.pending_jobs[0].keep_both);
+            assert_eq!(model.pending_jobs[0].limit_mib, 8);
+        }
+
+        #[test]
+        fn rejecting_a_preset_leaves_existing_queue_and_preview_intact() {
+            let mut model = Model {
+                files: vec![PathBuf::from(r"C:\fixture\files"); 1_000],
+                preview: Some(PreviewSummary::default()),
+                ..Model::default()
+            };
+            let before = model.queue();
+            assert!(
+                model
+                    .apply_preset(Preset::Destinations(vec![PathBuf::from(
+                        r"C:\fixture\dest"
+                    )]))
+                    .is_err()
+            );
+            assert_eq!(model.queue(), before);
+            assert!(model.preview.is_some());
         }
 
         #[test]
