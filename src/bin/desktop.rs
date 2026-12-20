@@ -279,6 +279,7 @@ mod win {
     struct Model {
         pending_jobs: Vec<PendingJob>,
         jobs_open: bool,
+        advanced_open: bool,
         sequence_on: bool,
         active_job: Option<String>,
         jobs_message: Option<String>,
@@ -519,6 +520,115 @@ mod win {
             });
             if modal.inner || modal.should_close() {
                 self.jobs_open = false;
+            }
+        }
+
+        fn advanced_dialog(&mut self, ctx: &egui::Context) {
+            let modal = egui::Modal::new(egui::Id::new("advanced-transfer-options")).show(ctx, |ui| {
+                ui.set_max_width(510.0);
+                ui.heading("Advanced");
+                ui.label("Saved jobs, recovery files, and transfer limits.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(format!("Queued jobs ({})", self.pending_jobs.len())).clicked() {
+                        self.jobs_open = true;
+                        self.advanced_open = false;
+                    }
+                    if let Some(message) = &self.jobs_message {
+                        ui.label(message);
+                    }
+                });
+                ui.separator();
+                ui.add_enabled_ui(self.run.is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Open queue…").clicked()
+                            && let Some(path) = self.queue_dialog("Open queue").pick_file()
+                        {
+                            self.open_queue(&path);
+                        }
+                        if ui.button("Save new queue…").clicked()
+                            && let Some(path) = self.queue_dialog("Save new queue").set_file_name("queue.json").save_file()
+                        {
+                            self.save_queue(&path);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let ready = !self.files.is_empty() && !self.dests.is_empty();
+                        let have_report = self.recovery_report.is_some();
+                        if ui.add_enabled(have_report, egui::Button::new("Save new retry report")).clicked()
+                            && let Some(path) = self.queue_dialog("Save new retry report").set_file_name("retry.json").save_file()
+                        {
+                            self.save_report(&path);
+                        }
+                        if ui.add_enabled(ready, egui::Button::new("Retry from saved report")).clicked()
+                            && let Some(path) = self.queue_dialog("Select a trusted retry report for this queue").pick_file()
+                        {
+                            self.load_retry_report(&path);
+                        }
+                    });
+                    ui.collapsing("Recovery files", |ui| {
+                        ui.label("A recovery session keeps the queue and its last retry report in one file. Opening it does not copy files.");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Open recovery session").clicked()
+                                && let Some(path) = self.queue_dialog("Open recovery session").pick_file()
+                            {
+                                self.open_recovery_session(&path);
+                            }
+                            if ui.add_enabled(self.recovery_report.is_some(), egui::Button::new("Save new recovery session")).clicked()
+                                && let Some(path) = self.queue_dialog("Save new recovery session").set_file_name("recovery.json").save_file()
+                            {
+                                self.save_recovery_session(&path);
+                            }
+                        });
+                    });
+                    if ui.button("Favorites and presets").clicked() {
+                        self.presets_open = true;
+                        self.advanced_open = false;
+                        self.queue_message = None;
+                        self.refresh_presets();
+                    }
+                    let heading = format!("Exclusions ({})", self.exclude_names.len());
+                    ui.collapsing(heading, |ui| {
+                        ui.label("Skip matching names inside folders. Explicit source selections stay included.");
+                        ui.horizontal(|ui| {
+                            let entry = egui::TextEdit::singleline(&mut self.exclusion_input)
+                                .hint_text(".git or *.tmp").char_limit(128);
+                            ui.add(entry);
+                            if ui.add_enabled(!self.exclusion_input.trim().is_empty(), egui::Button::new("Add exclusion")).clicked() {
+                                self.add_exclusion();
+                            }
+                        });
+                        let mut remove = None;
+                        egui::ScrollArea::vertical().id_salt("exclusions").max_height(72.0).show(ui, |ui| {
+                            for (i, pattern) in self.exclude_names.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(pattern);
+                                    if ui.small_button(format!("Remove {pattern}")).clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(i) = remove {
+                            self.exclude_names.remove(i);
+                            self.queue_edited();
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut self.keep_both, "Keep both files on name conflicts").changed() {
+                            self.invalidate_preview();
+                        }
+                        let cap = ui.label("Write limit (MiB/s, 0 = none)");
+                        ui.add(egui::DragValue::new(&mut self.limit_mib).range(0..=10_000)).labelled_by(cap.id);
+                    });
+                });
+                if let Some(message) = &self.queue_message {
+                    ui.label(message);
+                }
+                ui.separator();
+                ui.button("Close advanced").clicked()
+            });
+            if modal.inner || modal.should_close() {
+                self.advanced_open = false;
             }
         }
 
@@ -1120,7 +1230,7 @@ mod win {
                 ui.heading("Fluxit");
                 ui.label("Verified local copies. Existing files are never overwritten.");
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.strong(if self.status.is_empty() {
                         "Ready"
                     } else {
@@ -1167,144 +1277,101 @@ mod win {
                 if let Some(error) = &self.error {
                     ui.label(error);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(format!("Queued jobs ({})", self.pending_jobs.len())).clicked() {
-                        self.jobs_open = true;
-                    }
-                    if let Some(message) = &self.jobs_message {
-                        ui.label(message);
-                    }
-                });
-                ui.separator();
+                if let Some(message) = &self.queue_message {
+                    ui.label(message);
+                }
+                if let Some(message) = &self.jobs_message {
+                    ui.label(message);
+                }
                 ui.add_enabled_ui(!running, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Open queue…").clicked()
-                            && let Some(path) = self.queue_dialog("Open queue").pick_file()
-                        {
-                            self.open_queue(&path);
-                        }
-                        if ui.button("Save new queue…").clicked()
-                            && let Some(path) = self.queue_dialog("Save new queue").set_file_name("queue.json").save_file()
-                        {
-                            self.save_queue(&path);
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let ready = !self.files.is_empty() && !self.dests.is_empty();
-                        let have_report = self.recovery_report.is_some();
-                        if ui.add_enabled(have_report, egui::Button::new("Save new retry report")).clicked()
-                            && let Some(path) = self.queue_dialog("Save new retry report").set_file_name("retry.json").save_file()
-                        {
-                            self.save_report(&path);
-                        }
-                        if ui.add_enabled(ready && have_report, egui::Button::new("Retry unresolved")).clicked()
-                            && let Some(report) = self.recovery_report.clone()
-                        {
-                            self.retry_report(report);
-                        }
-                        if ui.add_enabled(ready, egui::Button::new("Retry from saved report")).clicked()
-                            && let Some(path) = self.queue_dialog("Select a trusted retry report for this queue").pick_file()
-                        {
-                            self.load_retry_report(&path);
-                        }
-                    });
-                    ui.collapsing("Recovery files", |ui| {
-                        ui.label("A recovery session keeps the queue and its last retry report in one file. Opening it does not copy files.");
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Open recovery session").clicked()
-                                && let Some(path) = self.queue_dialog("Open recovery session").pick_file()
-                            {
-                                self.open_recovery_session(&path);
-                            }
-                            if ui.add_enabled(self.recovery_report.is_some(), egui::Button::new("Save new recovery session")).clicked()
-                                && let Some(path) = self.queue_dialog("Save new recovery session").set_file_name("recovery.json").save_file()
-                            {
-                                self.save_recovery_session(&path);
-                            }
-                        });
-                    });
-                    if let Some(message) = &self.queue_message {
-                        ui.label(message);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Add files…").clicked()
-                            && let Some(paths) = rfd::FileDialog::new().pick_files()
-                            && unique(&mut self.files, paths)
-                        {
-                            self.queue_edited();
-                        }
-                        if ui.button("Add source folder…").clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_folder()
-                            && unique(&mut self.files, [path])
-                        {
-                            self.queue_edited();
-                        }
-                        if ui.button("Add destination…").clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_folder()
-                            && unique(&mut self.dests, [path])
-                        {
-                            self.queue_edited();
-                        }
-                    });
                     let mut removed = false;
                     ui.columns(2, |cols| {
-                        cols[0].strong("Sources");
-                        removed |= list(&mut cols[0], &mut self.files, "sources");
-                        cols[1].strong("Destinations");
-                        removed |= list(&mut cols[1], &mut self.dests, "destinations");
+                        cols[0].group(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.strong("From");
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Add files.").clicked()
+                                    && let Some(paths) = rfd::FileDialog::new().pick_files()
+                                    && unique(&mut self.files, paths)
+                                {
+                                    self.queue_edited();
+                                }
+                                if ui.button("Add source folder.").clicked()
+                                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                                    && unique(&mut self.files, [path])
+                                {
+                                    self.queue_edited();
+                                }
+                            });
+                            if self.files.is_empty() {
+                                ui.label("Choose files or a folder.");
+                            } else {
+                                removed |= list(ui, &mut self.files, "sources");
+                            }
+                        });
+                        cols[1].group(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.strong("To");
+                            if ui.button("Add destination.").clicked()
+                                && let Some(path) = rfd::FileDialog::new().pick_folder()
+                                && unique(&mut self.dests, [path])
+                            {
+                                self.queue_edited();
+                            }
+                            if self.dests.is_empty() {
+                                ui.label("Choose where the copies go.");
+                            } else {
+                                removed |= list(ui, &mut self.dests, "destinations");
+                            }
+                        });
                     });
                     if removed {
                         self.queue_edited();
                     }
-                    if ui.button("Favorites and presets").clicked() {
-                        self.presets_open = true;
-                        self.queue_message = None;
-                        self.refresh_presets();
-                    }
-                    let heading = format!("Exclusions ({})", self.exclude_names.len());
-                    ui.collapsing(heading, |ui| {
-                        ui.label("Skip matching names inside folders. Explicit source selections stay included.");
-                        ui.horizontal(|ui| {
-                            let entry = egui::TextEdit::singleline(&mut self.exclusion_input)
-                                .hint_text(".git or *.tmp").char_limit(128);
-                            ui.add(entry);
-                            if ui.add_enabled(!self.exclusion_input.trim().is_empty(), egui::Button::new("Add exclusion")).clicked() {
-                                self.add_exclusion();
-                            }
-                        });
-                        let mut remove = None;
-                        egui::ScrollArea::vertical().id_salt("exclusions").max_height(72.0).show(ui, |ui| {
-                            for (i, pattern) in self.exclude_names.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.label(pattern);
-                                    if ui.small_button(format!("Remove {pattern}")).clicked() {
-                                        remove = Some(i);
-                                    }
-                                });
-                            }
-                        });
-                        if let Some(i) = remove {
-                            self.exclude_names.remove(i);
-                            self.queue_edited();
-                        }
-                    });
                     ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut self.keep_both, "Keep both files on name conflicts").changed() {
-                            self.invalidate_preview();
-                        }
-                        let cap = ui.label("Write limit (MiB/s, 0 = none)");
-                        ui.add(egui::DragValue::new(&mut self.limit_mib).range(0..=10_000)).labelled_by(cap.id);
-                    });
-                    ui.horizontal(|ui| {
                         let ready = !self.files.is_empty() && !self.dests.is_empty();
-                        if ui.add_enabled(ready, egui::Button::new("Preview transfer")).clicked() {
+                        let preview = egui::Button::new("Preview transfer")
+                            .min_size(egui::vec2(125.0, 34.0));
+                        if ui.add_enabled(ready, preview).clicked() {
                             self.launch_preview();
                         }
-                        if ui.add_enabled(ready, egui::Button::new("Copy and verify")).clicked() {
+                        let copy = egui::Button::new(egui::RichText::new("Copy and verify").strong())
+                            .min_size(egui::vec2(140.0, 34.0));
+                        if ui.add_enabled(ready, copy).clicked() {
                             self.launch(self.queue(), false);
+                        }
+                        if ui.button("Advanced").clicked() {
+                            self.advanced_open = true;
                         }
                     });
                 });
+                if !self.pending_jobs.is_empty() || self.active_job.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("Queued jobs ({})", self.pending_jobs.len())).clicked() {
+                            self.jobs_open = true;
+                        }
+                        if self.sequence_on
+                            && self.active_job.is_some()
+                            && ui.button("Pause after this job").clicked()
+                        {
+                            self.sequence_on = false;
+                            self.jobs_message = Some("The sequence will pause after this job.".into());
+                        }
+                    });
+                }
+                if self.keep_both || self.limit_mib > 0 || !self.exclude_names.is_empty() {
+                    let mut active = Vec::new();
+                    if self.keep_both {
+                        active.push("Keep both".to_owned());
+                    }
+                    if self.limit_mib > 0 {
+                        active.push(format!("{} MiB/s write limit", self.limit_mib));
+                    }
+                    if !self.exclude_names.is_empty() {
+                        active.push(format!("{} exclusions", self.exclude_names.len()));
+                    }
+                    ui.label(format!("Active options: {}", active.join(" / ")));
+                }
                 ui.separator();
                 if self.status == "Preview ready"
                     && let Some(p) = &self.preview
@@ -1361,7 +1428,17 @@ mod win {
                     .values()
                     .filter(|r| matches!(r.state.as_str(), "Needs attention" | "Skipped"))
                     .count();
-                ui.horizontal(|ui| {
+                ui.heading("Results");
+                ui.horizontal_wrapped(|ui| {
+                    let retry_ready = !running
+                        && !self.files.is_empty()
+                        && !self.dests.is_empty()
+                        && self.recovery_report.is_some();
+                    if ui.add_enabled(retry_ready, egui::Button::new("Retry unresolved")).clicked()
+                        && let Some(report) = self.recovery_report.clone()
+                    {
+                        self.retry_report(report);
+                    }
                     if self.preview.is_some() {
                         ui.strong(format!("Previous transfer results needing attention: {attention}"));
                     } else {
@@ -1415,6 +1492,9 @@ mod win {
                     self.retry_one(id);
                 }
             });
+            if self.advanced_open && !running {
+                self.advanced_dialog(ctx);
+            }
             if self.presets_open && !running {
                 self.preset_dialog(ctx);
             }
@@ -1507,7 +1587,20 @@ mod win {
                 .with_min_inner_size([650.0, 480.0]),
             ..Default::default()
         };
-        eframe::run_native("Fluxit", options, Box::new(move |_| Ok(Box::new(model))))?;
+        eframe::run_native(
+            "Fluxit",
+            options,
+            Box::new(move |creation| {
+                let mut style = (*creation.egui_ctx.style()).clone();
+                for size in style.text_styles.values_mut() {
+                    size.size *= 1.12;
+                }
+                style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+                style.spacing.button_padding = egui::vec2(9.0, 4.0);
+                creation.egui_ctx.set_style(style);
+                Ok(Box::new(model))
+            }),
+        )?;
         Ok(())
     }
     #[cfg(test)]

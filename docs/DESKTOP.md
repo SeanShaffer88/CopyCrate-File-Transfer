@@ -2,6 +2,7 @@
 
 Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycrate-desktop.exe. The desktop starts that exact adjacent CLI without a command shell. There is no installer, automatic Explorer registration, or online service.
 
+Start in **From** and **To**. **Advanced** holds saved queues and jobs, presets, recovery files, exclusions, and the write limit. Active options and results stay visible when Advanced closes. Retry unresolved remains in Results.
 - **Preview transfer** reads the plan without creating transfer files or folders. Expand **Show conflicts and blocked items** for up to 50 examples. Save the CLI preview report for a full list. Changing queue fields clears an old preview.
 - **Copy and verify** scans the current queue again. A destination name conflict is reported rather than overwritten.
 - **Skip this file** asks the active worker to stop that file without stopping the other files in the job. Fluxit discards uncommitted staged data; an operation that already committed is still reported as copied. Retry unresolved includes the skipped rows.

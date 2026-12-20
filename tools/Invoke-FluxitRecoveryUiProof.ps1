@@ -92,6 +92,7 @@ try{
   $stamp=[DateTime]::new(2001,2,3,4,5,6,[DateTimeKind]::Utc)
   [IO.File]::SetLastWriteTimeUtc($outB,$stamp)
   Emit @{run=2;phase='initial-transfer';lockedItemReported=$true;goodFileVerified=$true}
+  Click 'Advanced'
   Click 'Recovery files'
   Click 'Save new recovery session'
   FillNativeDialog 'Save new recovery session' 'Save' $recovery
@@ -99,10 +100,16 @@ try{
   Need ((Get-Content -LiteralPath $recovery -Raw|ConvertFrom-Json).version -eq 1) 'Recovery session schema mismatch.'
   EndOwned
   Launch ''
+  Expect 'From'
+  Expect 'To'
+  Expect 'Results'
+  Need (!(Find $script:main 'Open recovery session' $null)) 'Advanced controls are visible by default.'
+  Click 'Advanced'
   Click 'Recovery files'
   Click 'Open recovery session'
   FillNativeDialog 'Open recovery session' 'Open' $recovery
   Expect 'Recovery session opened for review. Use Retry unresolved to retry the prior failed rows.'
+  Click 'Close advanced'
   Need (!(Test-Path -LiteralPath $outA) -and [IO.File]::GetLastWriteTimeUtc($outB) -eq $stamp) 'Opening the session changed destinations.'
  }finally{$lock.Dispose()}
  Click 'Retry unresolved'
