@@ -181,6 +181,83 @@ pub mod document {
         write_new_bytes(path, &bytes)
     }
 
+    const JOB_LIST_VERSION: u8 = 1;
+    pub const MAX_PENDING_JOBS: usize = 24;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PendingJob {
+        pub name: String,
+        pub queue: Queue,
+        pub keep_both: bool,
+        pub limit_mib: u32,
+    }
+
+    impl PendingJob {
+        pub fn validate(&self) -> io::Result<()> {
+            if self.name.trim().is_empty()
+                || self.name.chars().count() > 64
+                || self.name.chars().any(char::is_control)
+            {
+                return Err(invalid(
+                    "job names must contain 1 to 64 non-control characters",
+                ));
+            }
+            if self.queue.files.is_empty() || self.queue.destinations.is_empty() {
+                return Err(invalid("each job needs a source and a destination"));
+            }
+            if self.limit_mib > 10_000 {
+                return Err(invalid("the write limit cannot exceed 10,000 MiB/s"));
+            }
+            validate_intent(&self.queue)
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoredJobList {
+        version: u8,
+        jobs: Vec<PendingJob>,
+    }
+
+    #[derive(Serialize)]
+    struct JobListView<'a> {
+        version: u8,
+        jobs: &'a [PendingJob],
+    }
+
+    fn validate_job_list(jobs: &[PendingJob]) -> io::Result<()> {
+        if !(1..=MAX_PENDING_JOBS).contains(&jobs.len()) {
+            return Err(invalid("save or open 1 to 24 pending jobs"));
+        }
+        jobs.iter().try_for_each(PendingJob::validate)
+    }
+
+    pub fn read_job_list(path: &Path) -> io::Result<Vec<PendingJob>> {
+        let bytes = read_bytes(path, MAX_QUEUE_BYTES, "job list exceeds 8 MiB")?;
+        let list: StoredJobList = serde_json::from_slice(&bytes)?;
+        if list.version != JOB_LIST_VERSION {
+            return Err(invalid(
+                "unsupported job list version; the file was not changed",
+            ));
+        }
+        validate_job_list(&list.jobs)?;
+        Ok(list.jobs)
+    }
+
+    pub fn write_new_job_list(path: &Path, jobs: &[PendingJob]) -> io::Result<()> {
+        validate_job_list(jobs)?;
+        let mut bytes = serde_json::to_vec_pretty(&JobListView {
+            version: JOB_LIST_VERSION,
+            jobs,
+        })?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_QUEUE_BYTES {
+            return Err(invalid("job list exceeds 8 MiB"));
+        }
+        write_new_bytes(path, &bytes)
+    }
+
     pub fn write_new_retry_report(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
             return Err(invalid("retry report is empty or exceeds 64 MiB"));
@@ -285,5 +362,71 @@ mod tests {
                 .contains("8 MiB")
         );
         assert!(document::read(&root.path().join("not-a-queue.txt")).is_err());
+    }
+}
+
+#[cfg(all(test, windows, feature = "desktop"))]
+mod job_list_tests {
+    use super::{
+        Queue,
+        document::{self, PendingJob},
+    };
+    use std::fs;
+
+    #[test]
+    fn saved_jobs_preserve_order_destinations_rules_and_speed_without_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("jobs.json");
+        let jobs = [
+            PendingJob {
+                name: "first".into(),
+                queue: Queue {
+                    files: vec![root.path().join("source one")],
+                    destinations: vec![root.path().join("target one")],
+                    exclude_names: vec!["*.tmp".into()],
+                },
+                keep_both: true,
+                limit_mib: 5,
+            },
+            PendingJob {
+                name: "second".into(),
+                queue: Queue {
+                    files: vec![root.path().join("source two")],
+                    destinations: vec![root.path().join("target two")],
+                    exclude_names: vec![],
+                },
+                keep_both: false,
+                limit_mib: 0,
+            },
+        ];
+        document::write_new_job_list(&file, &jobs).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(document::read_job_list(&file).unwrap(), jobs);
+        assert_eq!(
+            document::write_new_job_list(&file, &jobs[1..])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(file).unwrap(), bytes);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn incomplete_future_and_unsafe_job_lists_remain_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("jobs.json");
+        for raw in [
+            "{",
+            r#"{"version":2,"jobs":[]}"#,
+            r#"{"version":1,"jobs":[]}"#,
+            r#"{"version":1,"jobs":[{"name":"Test","queue":{"files":[],"destinations":[]},"keep_both":true,"limit_mib":0}]}"#,
+            r#"{"version":1,"jobs":[{"name":"Test","queue":{"files":["C:relative"],"destinations":["C:\\target"]},"keep_both":true,"limit_mib":0}]}"#,
+            r#"{"version":1,"jobs":[{"name":"Test","queue":{"files":["C:\\source"],"destinations":["C:\\target"]},"keep_both":true,"limit_mib":10001}]}"#,
+        ] {
+            fs::write(&file, raw).unwrap();
+            assert!(document::read_job_list(&file).is_err(), "{raw}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        }
     }
 }

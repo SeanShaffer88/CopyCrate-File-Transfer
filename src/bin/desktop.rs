@@ -6,6 +6,7 @@ mod win {
         Entry as SavedPreset, Kind as PresetKind, Library as PresetLibrary, Preset,
     };
     use copycrate::queue::{Queue, check_entry_limit, document};
+    use document::{MAX_PENDING_JOBS, PendingJob};
     use eframe::egui;
     use serde::Deserialize;
     use std::sync::Arc;
@@ -266,16 +267,6 @@ mod win {
                 && code == i32::from(self.conflicts > 0 || self.blocked > 0)
         }
     }
-    #[derive(Clone)]
-    struct PendingJob {
-        name: String,
-        queue: Queue,
-        keep_both: bool,
-        limit_mib: u32,
-    }
-
-    const MAX_PENDING_JOBS: usize = 24;
-
     #[derive(Default)]
     struct Model {
         pending_jobs: Vec<PendingJob>,
@@ -312,21 +303,45 @@ mod win {
     }
     impl Model {
         fn enqueue(&mut self, name: String, queue: Queue) {
+            let job = PendingJob {
+                name,
+                queue,
+                keep_both: self.keep_both,
+                limit_mib: self.limit_mib,
+            };
             self.jobs_message = if self.pending_jobs.len() >= MAX_PENDING_JOBS {
                 Some("The list is full. Remove or run a pending job first.".into())
-            } else if queue.files.is_empty() || queue.destinations.is_empty() {
-                Some("A job needs at least one source and one destination.".into())
-            } else if let Err(error) = check_entry_limit(&queue) {
+            } else if let Err(error) = job.validate() {
                 Some(format!("Cannot queue this job: {error}"))
             } else {
-                self.pending_jobs.push(PendingJob {
-                    name,
-                    queue,
-                    keep_both: self.keep_both,
-                    limit_mib: self.limit_mib,
-                });
+                self.pending_jobs.push(job);
                 Some("Added a pending job. It will not start until you run the list.".into())
             };
+        }
+
+        fn open_job_list(&mut self, path: &Path) {
+            if self.run.is_some() {
+                return;
+            }
+            self.jobs_message = Some(match document::read_job_list(path) {
+                Ok(jobs) => {
+                    self.pending_jobs = jobs;
+                    self.sequence_on = false;
+                    "Pending jobs replaced. Select Run queued jobs to start.".into()
+                }
+                Err(err) => format!("Cannot open job list: {err}"),
+            });
+        }
+
+        fn save_job_list(&mut self, path: &Path) {
+            self.jobs_message = Some(
+                match document::write_new_job_list(path, &self.pending_jobs) {
+                    Ok(()) => {
+                        "Saved a new job list. It contains only jobs that have not started.".into()
+                    }
+                    Err(err) => format!("Cannot save job list: {err}"),
+                },
+            );
         }
 
         fn start_next_job(&mut self) {
@@ -380,7 +395,7 @@ mod win {
                     ui.label(format!("Running: {name}"));
                 }
                 ui.label(
-                    "Pending jobs are kept until you close Fluxit. Save important queues as files.",
+                    "Save a job list to reopen pending jobs after a restart. It never saves or starts the active job.",
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Add saved queue to jobs").clicked()
@@ -407,6 +422,18 @@ mod win {
                         .clicked()
                     {
                         self.enqueue("Current queue".into(), self.queue());
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!self.pending_jobs.is_empty(), egui::Button::new("Save new job list")).clicked()
+                        && let Some(path) = self.queue_dialog("Save new job list").set_file_name("jobs.json").save_file()
+                    {
+                        self.save_job_list(&path);
+                    }
+                    if ui.add_enabled(self.run.is_none(), egui::Button::new("Replace pending from job list")).clicked()
+                        && let Some(path) = self.queue_dialog("Open saved job list and replace pending jobs").pick_file()
+                    {
+                        self.open_job_list(&path);
                     }
                 });
                 let mut edit = None;
@@ -1294,6 +1321,24 @@ mod win {
             }
         }
     }
+    fn review_sources(paths: &[std::ffi::OsString]) -> std::io::Result<Vec<PathBuf>> {
+        if !(1..=1000).contains(&paths.len()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Select 1 to 1,000 local files or folders to review.",
+            ));
+        }
+        let mut files = Vec::new();
+        for arg in paths {
+            let path = PathBuf::from(arg);
+            copycrate::queue::check_user_path(&path)?;
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        Ok(files)
+    }
+
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if args.first().is_some_and(|a| a == "--controller-test") {
@@ -1335,8 +1380,24 @@ mod win {
         }
         let mut model = Model::default();
         if args.first().is_some_and(|a| a == "--open-queue") {
-            let path = Path::new(args.get(1).ok_or("missing queue path")?);
+            if args.len() != 2 {
+                return Err("supply exactly one queue file to open".into());
+            }
+            let path = Path::new(&args[1]);
             model.accept_queue(document::read(path)?, path);
+        } else if args.first().is_some_and(|a| a == "--review-sources") {
+            match review_sources(&args[1..]) {
+                Ok(files) => {
+                    model.files = files;
+                    model.queue_message = Some(
+                        "Review these sources, then choose a destination. Nothing has been copied."
+                            .into(),
+                    );
+                }
+                Err(err) => model.queue_message = Some(format!("No sources were added: {err}")),
+            }
+        } else if !args.is_empty() {
+            return Err("unknown Fluxit desktop arguments".into());
         }
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
@@ -1418,6 +1479,17 @@ mod win {
             assert_eq!(preview.details[0].target, r"C:\Fixture\file-0.txt");
             assert_eq!(preview.details[0].reason, "Destination file already exists");
             assert_eq!(bounded_preview_text("1234", 3), "123...");
+        }
+
+        #[test]
+        fn explorer_selection_is_review_only_and_requires_local_paths() {
+            let left = std::ffi::OsString::from(r"C:\fixture\with spaces.txt");
+            let right = std::ffi::OsString::from(r"D:\fixture\folder");
+            let files = review_sources(&[left.clone(), right.clone(), left.clone()]).unwrap();
+            assert_eq!(files, vec![PathBuf::from(left), PathBuf::from(right)]);
+            assert!(review_sources(&[]).is_err());
+            assert!(review_sources(&[std::ffi::OsString::from("--destination")]).is_err());
+            assert!(review_sources(&[std::ffi::OsString::from(r"\\share\root\file")]).is_err());
         }
 
         #[test]

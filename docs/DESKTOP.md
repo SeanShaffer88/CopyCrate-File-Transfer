@@ -1,6 +1,6 @@
 # Fluxit desktop
 
-Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycrate-desktop.exe. The desktop starts that exact adjacent CLI without a command shell. There is no installer, Explorer registration, or online service.
+Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycrate-desktop.exe. The desktop starts that exact adjacent CLI without a command shell. There is no installer, automatic Explorer registration, or online service.
 
 - **Preview transfer** reads the plan without creating transfer files or folders. Expand **Show conflicts and blocked items** for up to 50 examples. Save the CLI preview report for a full list. Changing queue fields clears an old preview.
 - **Copy and verify** scans the current queue again. A destination name conflict is reported rather than overwritten.
@@ -12,7 +12,17 @@ Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycr
 
 - **Keep both files on name conflicts** leaves the old file intact and plans a distinct sibling name for the new copy, without identifying duplicates by size. Preview lists the alternate names; Copy checks again. A collision that appears after Copy starts is reported, not overwritten. Retry unresolved uses the previously selected alternate name for that row.
 - **Write limit** sets the aggregate write pace in MiB/s across workers in a job. Zero leaves it unlimited. Reading, verification, and device buffering are not capped.
-- **Queued jobs** adds snapshots of the current or saved queues to a run list (up to 24 pending). Move or remove pending jobs without disturbing the active job. The sequence runs one job at a time and pauses if a job is stopped or has anything to review, retaining its retry report. Pending jobs are session-only. Save important queue files before closing.
+- **Queued jobs** adds snapshots of the current or saved queues to a run list (up to 24 pending). Move or remove pending jobs without disturbing the active job. The sequence runs one job at a time and pauses if a job is stopped or has anything to review, retaining its retry report. **Save new job list** saves pending snapshots, including their conflict and write-limit choices, without replacing an existing file. **Replace pending from job list** validates the whole file first and does not start it. Running and completed jobs are not part of that file; keep the matching retry report separately.
 - The desktop retains up to 2,000 transfer rows and shows its display limit separately. Use the CLI for full reports. Keep queue and retry files private; they contain local paths.
+
+## Optional Explorer Send to
+
+The source tree includes **tools/Set-FluxitSendTo.ps1**. It adds only a shortcut in the current user's **Send to** menu. It does not change Explorer defaults or register a shell extension. Use **-WhatIf** to preview either action.
+
+    .\tools\Set-FluxitSendTo.ps1 -Action Install -DesktopExe 'E:\Apps\Fluxit\copycrate-desktop.exe' -WhatIf
+    .\tools\Set-FluxitSendTo.ps1 -Action Install -DesktopExe 'E:\Apps\Fluxit\copycrate-desktop.exe'
+    .\tools\Set-FluxitSendTo.ps1 -Action Remove -DesktopExe 'E:\Apps\Fluxit\copycrate-desktop.exe'
+
+**Fluxit (review sources)** opens the selected paths in the editor without choosing a destination or starting a copy. Review the inputs, choose a destination, and then preview or copy. The helper refuses to replace an existing shortcut or remove a shortcut for another Fluxit path.
 
 Build both EXEs from the same source with cargo build --release --locked --features desktop --bins. Opening an existing queue from the command line for review uses copycrate-desktop.exe --open-queue followed by the queue path. Source-only and design notes outside this page may describe older pilots or future features, not this release.
