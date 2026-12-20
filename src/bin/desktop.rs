@@ -15,7 +15,7 @@ mod win {
     use serde::Deserialize;
     use std::sync::Arc;
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         fs,
         io::{BufRead, BufReader},
         os::windows::process::CommandExt,
@@ -179,13 +179,19 @@ mod win {
     }
     #[derive(Default)]
     struct Row {
-        active: bool,
         skip_pending: bool,
         source: Option<PathBuf>,
         target: Option<PathBuf>,
         state: String,
         detail: Option<String>,
     }
+    impl Row {
+        fn needs_attention(&self) -> bool {
+            matches!(self.state.as_str(), "Needs attention" | "Skipped")
+        }
+    }
+    const RETAINED_ROWS: usize = 2_000;
+    const VISIBLE_RESULTS: usize = 200;
     const MAX_PREVIEW_DETAILS: usize = 50;
 
     struct PreviewIssue {
@@ -299,6 +305,9 @@ mod win {
         excluded: usize,
         run: Option<Running>,
         rows: BTreeMap<usize, Row>,
+        active_rows: BTreeMap<usize, Row>,
+        evictable_rows: BTreeSet<usize>,
+        omitted_attention: usize,
         status: String,
         error: Option<String>,
         total: Option<usize>,
@@ -990,8 +999,11 @@ mod win {
                     self.excluded = 0;
                     self.stopped = false;
                     self.queue_message = None;
+                    self.active_rows.clear();
                     if !retry {
                         self.rows.clear();
+                        self.evictable_rows.clear();
+                        self.omitted_attention = 0;
                         self.omitted_rows = 0;
                         self.base = 0;
                     } else {
@@ -1004,6 +1016,33 @@ mod win {
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
+        }
+        fn retain_result(&mut self, key: usize, row: Row) {
+            if self.rows.len() >= RETAINED_ROWS && !self.rows.contains_key(&key) {
+                self.omitted_rows += 1;
+                if !row.needs_attention() {
+                    return;
+                }
+                let Some(success) = self.evictable_rows.pop_first() else {
+                    self.omitted_attention += 1;
+                    return;
+                };
+                self.rows.remove(&success);
+            }
+            if row.needs_attention() {
+                self.evictable_rows.remove(&key);
+            } else {
+                self.evictable_rows.insert(key);
+            }
+            self.rows.insert(key, row);
+        }
+        fn attention_count(&self) -> usize {
+            self.rows.len() - self.evictable_rows.len() + self.omitted_attention
+        }
+        fn matching_results(&self) -> impl Iterator<Item = (&usize, &Row)> {
+            self.rows.iter().filter(|(_, r)| r.needs_attention()).chain(
+                self.rows.iter().filter(|(_, r)| !self.failed_only && !r.needs_attention()),
+            )
         }
         fn apply(&mut self, e: Event) {
             match e.event.as_str() {
@@ -1020,15 +1059,18 @@ mod win {
                 "job-start" | "phase-start" | "phase-progress" | "job-end" | "retry" => {
                     self.stopped |=
                         e.event == "job-end" && e.error.as_deref() == Some(TRANSFER_STOPPED);
-                    const RETAINED_ROWS: usize = 2_000;
                     let key = self.base + e.id;
-                    if self.rows.len() >= RETAINED_ROWS && !self.rows.contains_key(&key) {
-                        if e.event == "job-end" {
-                            self.omitted_rows += 1;
-                        }
-                        return;
-                    }
-                    let row = self.rows.entry(key).or_default();
+                    let terminal = e.event == "job-end";
+                    let mut completed = if terminal {
+                        self.active_rows.remove(&key).unwrap_or_default()
+                    } else {
+                        Row::default()
+                    };
+                    let row = if terminal {
+                        &mut completed
+                    } else {
+                        self.active_rows.entry(key).or_default()
+                    };
                     if let Some(s) = e.source {
                         row.source = Some(s);
                     }
@@ -1037,7 +1079,6 @@ mod win {
                     }
                     match e.event.as_str() {
                         "job-start" => {
-                            row.active = true;
                             row.skip_pending = false;
                             row.state = "Preparing".into();
                         }
@@ -1059,7 +1100,6 @@ mod win {
                             row.detail = e.error.map(|text| text.chars().take(400).collect());
                         }
                         "job-end" => {
-                            row.active = false;
                             row.skip_pending = false;
                             row.state = match e.status.as_deref() {
                                 Some("failed") if e.error.as_deref() == Some(TRANSFER_SKIPPED) => {
@@ -1075,6 +1115,9 @@ mod win {
                             row.detail = e.error.map(|text| text.chars().take(400).collect());
                         }
                         _ => {}
+                    }
+                    if terminal {
+                        self.retain_result(key, completed);
                     }
                 }
                 _ => {}
@@ -1101,11 +1144,13 @@ mod win {
                         && self.recovery_report.is_some()
                         && self.error.is_none();
                     self.run = None;
+                    self.active_rows.clear();
                     if let Some(id) = self.retrying.take()
                         && matches!(code, Ok(0))
                         && let Some(row) = self.rows.get_mut(&id)
                     {
                         row.state = "Resolved by retry".into();
+                        self.evictable_rows.insert(id);
                     }
                     self.status = match code {
                         Ok(0) => "Finished",
@@ -1133,9 +1178,9 @@ mod win {
                 return;
             };
             let Some(row) = self
-                .rows
+                .active_rows
                 .get_mut(&id)
-                .filter(|row| row.active && !row.skip_pending)
+                .filter(|row| !row.skip_pending)
             else {
                 return;
             };
@@ -1330,6 +1375,35 @@ mod win {
                         ui.label(format!("{n} file transfers in this run"));
                     }
                 });
+                if running && !self.active_rows.is_empty() {
+                    ui.heading("Current transfer");
+                    let mut skip = None;
+                    for (id, row) in &self.active_rows {
+                        ui.push_id(id, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&row.state);
+                                if let Some(src) = &row.source {
+                                    ui.label(src.file_name().unwrap_or(src.as_os_str()).to_string_lossy())
+                                        .on_hover_text(src.display().to_string());
+                                }
+                                if let Some(target) = &row.target {
+                                    ui.label(format!("to {}", target.parent().unwrap_or(target).display()));
+                                }
+                                if row.skip_pending {
+                                    ui.label("Skip requested. An active write may still finish.");
+                                } else if self.retrying.is_none() && ui.add_enabled(
+                                    self.run.as_ref().is_some_and(|run| !run.stop_requested && !run.preview),
+                                    egui::Button::new("Skip this file"),
+                                ).clicked() {
+                                    skip = Some(*id);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(id) = skip {
+                        self.skip_one(id);
+                    }
+                }
                 if let Some(run) = &mut self.run
                     && !run.preview
                 {
@@ -1495,11 +1569,7 @@ mod win {
                         }
                     });
                 }
-                let attention = self
-                    .rows
-                    .values()
-                    .filter(|r| matches!(r.state.as_str(), "Needs attention" | "Skipped"))
-                    .count();
+                let attention = self.attention_count();
                 ui.heading("Results");
                 ui.horizontal_wrapped(|ui| {
                     if self.preview.is_some() {
@@ -1511,14 +1581,11 @@ mod win {
                 });
                 if self.omitted_rows>0 {ui.label(format!("{} more completed rows not shown. To keep every result, run the CLI with a report.",self.omitted_rows));}
                 let mut retry = None;
-                let mut skip = None;
-                        let mut shown=0;
-                    for (id,row) in &self.rows {
-                            if self.failed_only && !matches!(row.state.as_str(), "Needs attention" | "Skipped") {
-                                continue;
-                            }
-                            if shown==200 {ui.label("Showing the first 200 matching rows. Use the report for the full list.");break;}
-                        shown+=1;
+                for (index,(id,row)) in self.matching_results().enumerate() {
+                    if index==VISIBLE_RESULTS {
+                        ui.label("Showing up to 200 results, with items needing attention first. Use the report for the full list.");
+                        break;
+                    }
                         ui.group(|ui| {
                                 ui.strong(&row.state);
                                 if let (Some(src), Some(dst)) = (&row.source, &row.target) {
@@ -1527,15 +1594,7 @@ mod win {
                                 if let Some(detail) = &row.detail {
                                     ui.label(detail);
                                 }
-                                if row.skip_pending {
-                                    ui.label("Skip requested. An active write may still finish.");
-                                }
-                                if row.active && running && self.retrying.is_none() && !row.skip_pending
-                                    && ui.button("Skip this file").clicked()
-                                {
-                                    skip = Some(*id);
-                                }
-                                if matches!(row.state.as_str(), "Needs attention" | "Skipped")
+                                if row.needs_attention()
                                     && ui
                                         .add_enabled(!running, egui::Button::new("Retry this item"))
                                         .clicked()
@@ -1545,9 +1604,6 @@ mod win {
                             });
                         }
 
-                if let Some(id) = skip {
-                    self.skip_one(id);
-                }
                 if let Some(id) = retry {
                     self.retry_one(id);
                 }
@@ -1670,6 +1726,66 @@ mod win {
 
         fn event(value: serde_json::Value) -> Event {
             serde_json::from_value(value).unwrap()
+        }
+
+        #[test]
+        fn current_transfer_can_be_skipped_past_both_history_caps_with_filter_on() {
+            use serde_json::json;
+
+            let root = tempfile::tempdir().unwrap();
+            let (_tx, rx) = mpsc::sync_channel(1);
+            let mut m = Model {
+                failed_only: true,
+                run: Some(Running {
+                    rx,
+                    pause: root.path().join("pause"),
+                    stop: root.path().join("stop"),
+                    paused: false,
+                    stop_requested: false,
+                    skip_dir: root.path().to_owned(),
+                    preview: false,
+                }),
+                ..Model::default()
+            };
+            for id in 0..RETAINED_ROWS {
+                m.apply(event(json!({"event":"job-end","id":id,"status":"copied"})));
+            }
+            let id = RETAINED_ROWS + 1;
+            m.apply(event(json!({"event":"job-start","id":id,"source":"queued.bin","target":"dest/queued.bin"})));
+            m.apply(event(json!({"event":"phase-progress","id":id,"phase":"copy","bytes":16,"expected_bytes":32})));
+            assert!(m.active_rows[&id].state.starts_with("Copying"));
+            assert_eq!(m.matching_results().count(), 0);
+            assert_eq!(m.rows.len(), RETAINED_ROWS);
+            m.skip_one(id);
+            assert!(root.path().join(id.to_string()).is_file());
+            assert!(m.active_rows[&id].skip_pending);
+            m.apply(event(json!({"event":"job-end","id":id,"status":"failed","error":TRANSFER_SKIPPED})));
+            assert!(m.active_rows.is_empty());
+            assert_eq!(m.attention_count(), 1);
+            assert_eq!(m.matching_results().next().unwrap().0, &id);
+            assert_eq!(m.rows.len(), RETAINED_ROWS);
+            assert_eq!(m.rows[&id].source.as_deref(), Some(Path::new("queued.bin")));
+        }
+
+        #[test]
+        fn late_failures_stay_visible_and_even_omitted_failures_count() {
+            use serde_json::json;
+
+            let mut m = Model::default();
+            for id in 0..RETAINED_ROWS {
+                m.apply(event(json!({"event":"job-end","id":id,"status":"copied"})));
+            }
+            let id = RETAINED_ROWS;
+            m.apply(event(json!({"event":"job-end","id":id,"status":"failed","error":"File locked"})));
+            assert_eq!(m.attention_count(), 1);
+            assert_eq!(m.matching_results().take(VISIBLE_RESULTS).next().unwrap().0, &id);
+            assert_eq!(m.omitted_rows, 1);
+            for id in RETAINED_ROWS+1..RETAINED_ROWS*2+1 {
+                m.apply(event(json!({"event":"job-end","id":id,"status":"failed","error":"File locked"})));
+            }
+            assert_eq!(m.rows.len(), RETAINED_ROWS);
+            assert_eq!(m.attention_count(), RETAINED_ROWS + 1);
+            assert_eq!(m.omitted_attention, 1);
         }
 
         #[test]
