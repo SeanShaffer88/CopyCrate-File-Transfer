@@ -307,6 +307,7 @@ mod win {
         preset_name: String,
         saved_presets: Option<Vec<SavedPreset>>,
         recovery_report: Option<Arc<Vec<u8>>>,
+        saved_session_for_review: bool,
         attempted_summary: Option<(usize, usize)>,
         stopped: bool,
     }
@@ -562,6 +563,7 @@ mod win {
                         if ui.add_enabled(ready, egui::Button::new("Retry from saved report")).clicked()
                             && let Some(path) = self.queue_dialog("Select a trusted retry report for this queue").pick_file()
                         {
+                            self.advanced_open = false;
                             self.load_retry_report(&path);
                         }
                     });
@@ -814,6 +816,8 @@ mod win {
                 Ok((queue, prior)) => {
                     self.accept_queue(queue, path);
                     self.recovery_report = Some(Arc::new(prior));
+                    self.saved_session_for_review = true;
+                    self.advanced_open = false;
                     self.queue_message = Some("Recovery session opened for review. Use Retry unresolved to retry the prior failed rows.".into());
                 }
                 Err(err) => {
@@ -847,6 +851,7 @@ mod win {
         fn queue_edited(&mut self) {
             self.invalidate_preview();
             self.recovery_report = None;
+            self.saved_session_for_review = false;
         }
         fn load_retry_report(&mut self, path: &Path) {
             match document::read_retry_report(path) {
@@ -949,6 +954,7 @@ mod win {
                         self.recovery_report = None;
                     }
                     self.attempted_summary = None;
+                    self.saved_session_for_review = false;
                     self.excluded = 0;
                     self.stopped = false;
                     self.queue_message = None;
@@ -1439,7 +1445,9 @@ mod win {
                     {
                         self.retry_report(report);
                     }
-                    if self.preview.is_some() {
+                    if self.saved_session_for_review {
+                        ui.strong("Saved results ready for retry");
+                    } else if self.preview.is_some() {
                         ui.strong(format!("Previous transfer results needing attention: {attention}"));
                     } else {
                         ui.strong(format!("Attention needed: {attention}"));

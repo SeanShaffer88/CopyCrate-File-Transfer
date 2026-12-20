@@ -109,7 +109,7 @@ try{
   Click 'Open recovery session'
   FillNativeDialog 'Open recovery session' 'Open' $recovery
   Expect 'Recovery session opened for review. Use Retry unresolved to retry the prior failed rows.'
-  Click 'Close advanced'
+  Expect 'Saved results ready for retry'
   Need (!(Test-Path -LiteralPath $outA) -and [IO.File]::GetLastWriteTimeUtc($outB) -eq $stamp) 'Opening the session changed destinations.'
  }finally{$lock.Dispose()}
  Click 'Retry unresolved'
