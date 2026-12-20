@@ -4,6 +4,7 @@ Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycr
 
 - **Preview transfer** reads the plan without creating transfer files or folders. Expand **Show conflicts and blocked items** for up to 50 examples. Save the CLI preview report for a full list. Changing queue fields clears an old preview.
 - **Copy and verify** scans the current queue again. A destination name conflict is reported rather than overwritten.
+- **Skip this file** asks the active worker to stop that file without stopping the other files in the job. Fluxit discards uncommitted staged data; an operation that already committed is still reported as copied. Retry unresolved includes the skipped rows.
 - **Pause** takes effect between I/O chunks. **Stop** ends the queue cooperatively. An OS operation already underway can finish. Wait for the result before closing the app.
 - **Retry this item** attempts only one file and destination. **Retry unresolved** attempts failed or stopped rows from the latest report without rewriting or rechecking earlier successes.
 - **Save new queue** and **Save new retry report** write only to a new file. To continue after reopening, use **Open queue**, then **Retry from saved report**. Opening a queue never starts copying automatically. A queue with changed paths or traversal will not match an earlier report.

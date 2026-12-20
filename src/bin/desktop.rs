@@ -1,11 +1,11 @@
 #[cfg(windows)]
 mod win {
-    use copycrate::TRANSFER_STOPPED;
     use copycrate::exclude::Exclusions;
     use copycrate::presets::{
         Entry as SavedPreset, Kind as PresetKind, Library as PresetLibrary, Preset,
     };
     use copycrate::queue::{Queue, check_entry_limit, document};
+    use copycrate::{TRANSFER_SKIPPED, TRANSFER_STOPPED};
     use document::{MAX_PENDING_JOBS, PendingJob};
     use eframe::egui;
     use serde::Deserialize;
@@ -52,6 +52,7 @@ mod win {
         stop: PathBuf,
         paused: bool,
         stop_requested: bool,
+        skip_dir: PathBuf,
         preview: bool,
     }
     enum ReportMode {
@@ -78,6 +79,8 @@ mod win {
         let manifest = run.path().join("queue.json");
         let pause = run.path().join("pause");
         let stop = run.path().join("stop");
+        let skip_dir = run.path().join("skip");
+        fs::create_dir(&skip_dir)?;
         fs::write(&manifest, serde_json::to_vec(&queue)?)?;
         let mut command = Command::new(exe);
         command.arg(manifest).arg("--progress-json");
@@ -94,7 +97,9 @@ mod win {
                 .arg("--pause-file")
                 .arg(&pause)
                 .arg("--stop-file")
-                .arg(&stop);
+                .arg(&stop)
+                .arg("--skip-dir")
+                .arg(&skip_dir);
         }
         let report = run.path().join("result.json");
         let stdout = match mode {
@@ -157,6 +162,7 @@ mod win {
             stop,
             paused: false,
             stop_requested: false,
+            skip_dir,
             preview,
         })
     }
@@ -169,6 +175,8 @@ mod win {
     }
     #[derive(Default)]
     struct Row {
+        active: bool,
+        skip_pending: bool,
         source: Option<PathBuf>,
         target: Option<PathBuf>,
         state: String,
@@ -850,7 +858,11 @@ mod win {
                         row.target = Some(t);
                     }
                     match e.event.as_str() {
-                        "job-start" => row.state = "Preparing".into(),
+                        "job-start" => {
+                            row.active = true;
+                            row.skip_pending = false;
+                            row.state = "Preparing".into();
+                        }
                         "phase-start" | "phase-progress" => {
                             let label = if e.phase.as_deref() == Some("copy") {
                                 "Copying"
@@ -869,7 +881,12 @@ mod win {
                             row.detail = e.error.map(|text| text.chars().take(400).collect());
                         }
                         "job-end" => {
+                            row.active = false;
+                            row.skip_pending = false;
                             row.state = match e.status.as_deref() {
+                                Some("failed") if e.error.as_deref() == Some(TRANSFER_SKIPPED) => {
+                                    "Skipped"
+                                }
                                 Some("copied") => "Copied and verified",
                                 Some("verified-existing") => "Already verified",
                                 Some("created-directory") => "Folder created",
@@ -923,6 +940,34 @@ mod win {
                 }
             }
         }
+        fn skip_one(&mut self, id: usize) {
+            let Some(raw_id) = id.checked_sub(self.base) else {
+                return;
+            };
+            let Some(run) = self
+                .run
+                .as_ref()
+                .filter(|run| !run.stop_requested && !run.preview)
+            else {
+                return;
+            };
+            let Some(row) = self
+                .rows
+                .get_mut(&id)
+                .filter(|row| row.active && !row.skip_pending)
+            else {
+                return;
+            };
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(run.skip_dir.join(raw_id.to_string()))
+            {
+                Ok(_) => row.skip_pending = true,
+                Err(error) => self.error = Some(format!("Cannot request skip: {error}")),
+            }
+        }
+
         fn retry_one(&mut self, id: usize) {
             if self.run.is_some() {
                 return;
@@ -1269,7 +1314,7 @@ mod win {
                 let attention = self
                     .rows
                     .values()
-                    .filter(|r| r.state == "Needs attention")
+                    .filter(|r| matches!(r.state.as_str(), "Needs attention" | "Skipped"))
                     .count();
                 ui.horizontal(|ui| {
                     if self.preview.is_some() {
@@ -1281,12 +1326,13 @@ mod win {
                 });
                 if self.omitted_rows>0 {ui.label(format!("{} more completed rows not shown. To keep every result, run the CLI with a report.",self.omitted_rows));}
                 let mut retry = None;
+                let mut skip = None;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let mut shown=0;
                     for (id,row) in &self.rows {
-                            if self.failed_only && row.state != "Needs attention" {
+                            if self.failed_only && !matches!(row.state.as_str(), "Needs attention" | "Skipped") {
                                 continue;
                             }
                             if shown==200 {ui.label("Showing the first 200 matching rows. Use the report for the full list.");break;}
@@ -1299,7 +1345,15 @@ mod win {
                                 if let Some(detail) = &row.detail {
                                     ui.label(detail);
                                 }
-                                if row.state == "Needs attention"
+                                if row.skip_pending {
+                                    ui.label("Skip requested. An active write may still finish.");
+                                }
+                                if row.active && running && self.retrying.is_none() && !row.skip_pending
+                                    && ui.button("Skip this file").clicked()
+                                {
+                                    skip = Some(*id);
+                                }
+                                if matches!(row.state.as_str(), "Needs attention" | "Skipped")
                                     && ui
                                         .add_enabled(!running, egui::Button::new("Retry this item"))
                                         .clicked()
@@ -1309,6 +1363,9 @@ mod win {
                             });
                         }
                     });
+                if let Some(id) = skip {
+                    self.skip_one(id);
+                }
                 if let Some(id) = retry {
                     self.retry_one(id);
                 }

@@ -4,9 +4,9 @@ mod native_copy_proof;
 mod origin;
 
 use clap::Parser;
-use copycrate::TRANSFER_STOPPED;
 use copycrate::exclude;
 use copycrate::queue::{MAX_QUEUE_BYTES, Queue, check_entry_limit, check_user_path, parse_queue};
+use copycrate::{TRANSFER_SKIPPED, TRANSFER_STOPPED};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -68,6 +68,9 @@ struct Args {
     /// Stop safely when this marker appears. Keep finished transfers.
     #[arg(long)]
     stop_file: Option<PathBuf>,
+    /// A marker named with a transfer row ID skips that file cooperatively.
+    #[arg(long, value_name = "LOCAL_DIR", conflicts_with = "preview")]
+    skip_dir: Option<PathBuf>,
     /// Experimental: preserve and verify a Windows origin marker on new NTFS copies.
     #[arg(long, conflicts_with = "accept_verified_existing")]
     preserve_origin_marker: bool,
@@ -928,6 +931,7 @@ async fn create_dir(j: &Job, args: &Args) -> io::Result<&'static str> {
 struct Control<'a> {
     pause: Option<&'a Path>,
     stop: Option<&'a Path>,
+    skip: Option<&'a Path>,
 }
 
 impl<'a> From<&'a Args> for Control<'a> {
@@ -935,6 +939,7 @@ impl<'a> From<&'a Args> for Control<'a> {
         Self {
             pause: args.pause_file.as_deref(),
             stop: args.stop_file.as_deref(),
+            skip: None,
         }
     }
 }
@@ -945,6 +950,13 @@ impl Control<'_> {
             if let Some(stop) = self.stop {
                 match fs::symlink_metadata(stop).await {
                     Ok(_) => return Err(io::Error::other(TRANSFER_STOPPED)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(skip) = self.skip {
+                match fs::symlink_metadata(skip).await {
+                    Ok(_) => return Err(io::Error::other(TRANSFER_SKIPPED)),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
@@ -995,7 +1007,11 @@ async fn transfer(
     id: usize,
     attempt: u8,
 ) -> io::Result<(u64, blake3::Hash, &'static str)> {
-    let control = Control::from(a);
+    let skip = a.skip_dir.as_ref().map(|dir| dir.join(id.to_string()));
+    let control = Control {
+        skip: skip.as_deref(),
+        ..Control::from(a)
+    };
     let event = |phase| (a.progress_json, id, attempt, phase);
     control.wait().await?;
     let root = j
@@ -1494,6 +1510,16 @@ fn output_next_retry(mut prior: PriorReport, rows: Vec<Row>) -> io::Result<()> {
 }
 
 async fn execute(mut args: Args) -> Result<bool, Box<dyn std::error::Error>> {
+    if let Some(dir) = &args.skip_dir {
+        check_user_path(dir)?;
+        let checked = local_path(dir).await?;
+        if !fs::symlink_metadata(&checked).await?.is_dir() {
+            return Err(
+                invalid("skip marker location must be an existing ordinary directory").into(),
+            );
+        }
+        args.skip_dir = Some(checked);
+    }
     if !cfg!(windows) && args.preserve_origin_marker {
         return Err(invalid("origin marker preservation is only supported on Windows").into());
     }
@@ -1673,6 +1699,7 @@ async fn stop_discards_staged_copy_without_committing_it() {
         Control {
             pause: None,
             stop: Some(&marker),
+            skip: None,
         },
         (false, 0, 1),
         (&file, modified),

@@ -1719,3 +1719,78 @@ fn write_limit_is_shared_across_destinations() {
         assert_eq!(fs::read(target).unwrap(), vec![0x29; 1024 * 1024]);
     }
 }
+
+#[test]
+fn skipping_an_active_file_discards_partial_output_and_only_it_retries() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let f = Fixture::new();
+    fs::write(&f.source, vec![0x54; 2 * 1024 * 1024]).unwrap();
+    let sibling = f._dir.path().join("sibling.txt");
+    fs::write(&sibling, b"continue").unwrap();
+    fs::write(
+        &f.queue,
+        serde_json::to_vec(&json!({
+            "files":[f.source,sibling], "destinations":[f.dest]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let skip = f._dir.path().join("skip");
+    fs::create_dir(&skip).unwrap();
+    let mut child = f
+        .command()
+        .args([
+            "--workers",
+            "1",
+            "--limit-mib",
+            "1",
+            "--progress-json",
+            "--report",
+            "retry-json",
+            "--skip-dir",
+        ])
+        .arg(&skip)
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(events.read_line(&mut line).unwrap(), 0);
+        let event: Value = serde_json::from_str(&line).unwrap();
+        if event["event"] == "phase-progress"
+            && event["id"] == 0
+            && event["phase"] == "copy"
+            && event["bytes"].as_u64().unwrap_or(0) > 0
+        {
+            break;
+        }
+    }
+    fs::write(skip.join("0"), []).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let result = report(&output);
+    assert_eq!(result["rows"][0]["error"], copycrate::TRANSFER_SKIPPED);
+    assert_eq!(result["rows"][1]["status"], "copied");
+    let target = f.dest.join("source.txt");
+    let sibling_copy = f.dest.join("sibling.txt");
+    assert!(!target.exists());
+    assert_eq!(fs::read(&sibling_copy).unwrap(), b"continue");
+    assert_eq!(fs::read_dir(&f.dest).unwrap().count(), 1);
+    let prior = f._dir.path().join("prior.json");
+    fs::write(&prior, output.stdout).unwrap();
+    let result = f
+        .command()
+        .args(["--report", "retry-next-json", "--retry-failed"])
+        .arg(&prior)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(report(&result)["not_reverified"], json!([1]));
+    assert_eq!(fs::read(target).unwrap(), fs::read(f.source).unwrap());
+    assert_eq!(fs::read(sibling_copy).unwrap(), b"continue");
+}
