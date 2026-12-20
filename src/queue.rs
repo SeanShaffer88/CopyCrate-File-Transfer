@@ -120,7 +120,7 @@ pub mod document {
         Ok(())
     }
 
-    fn check_document_location(path: &Path) -> io::Result<&Path> {
+    pub(crate) fn check_document_location(path: &Path) -> io::Result<&Path> {
         check_user_path(path)?;
         if path
             .extension()
@@ -143,7 +143,7 @@ pub mod document {
         Ok(parent)
     }
 
-    fn read_bytes(path: &Path, limit: u64, limit_message: &str) -> io::Result<Vec<u8>> {
+    pub(crate) fn read_bytes(path: &Path, limit: u64, limit_message: &str) -> io::Result<Vec<u8>> {
         check_document_location(path)?;
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
@@ -188,7 +188,7 @@ pub mod document {
         write_new_bytes(path, bytes)
     }
 
-    fn write_new_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_new_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let parent = check_document_location(path)?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         staged.write_all(bytes)?;

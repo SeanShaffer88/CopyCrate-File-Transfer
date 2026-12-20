@@ -6,7 +6,7 @@ Bounded concurrent Tokio file I/O; explicit file and directory queues edited bef
 
 ## Remaining product work
 
-1. Add saved favorites and richer exclusion presets. Keep path and metadata policies conservative.
+1. Qualify portable destination favorites and named exclusion presets in the Windows desktop. Keep path and metadata policies conservative.
 2. Expand the existing desktop queue with prioritization, scheduling, bandwidth controls and ETA. Leave ordering fixed during an active run unless separately verified. Add recovery journal and byte-level resume only after interruption and source-change tests.
 3. Add an opt-in Windows Explorer entry with easy removal and without replacing Explorer defaults. Add signed behavior tests in an isolated Windows 11 environment before suggesting production use; signing is not assumed available.
 4. Qualify atomic replacement, safe move, ACLs and Windows alternate streams independently. Keep copy-only and refuse unsupported paths by default until those tests pass.

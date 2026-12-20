@@ -7,6 +7,9 @@ Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycr
 - **Pause** takes effect between I/O chunks. **Stop** ends the queue cooperatively. An OS operation already underway can finish. Wait for the result before closing the app.
 - **Retry this item** attempts only one file and destination. **Retry unresolved** attempts failed or stopped rows from the latest report without rewriting or rechecking earlier successes.
 - **Save new queue** and **Save new retry report** write only to a new file. To continue after reopening, use **Open queue**, then **Retry from saved report**. Opening a queue never starts copying automatically. A queue with changed paths or traversal will not match an earlier report.
+- **Favorites and presets** saves the current destinations or current exclusions under a name. **Use destinations** or **Use exclusions** replaces just that part of the queue. It does not select sources or start a transfer. Preview the changed queue before copying.
+- Each saved item is a new JSON file in **FluxitPresets** beside the two EXEs. Existing files are never replaced. There are no writes until you choose **Save**. Keep the folder with the portable app to take presets with you; favorites contain absolute local paths that might not exist on another PC. To remove a saved item, remove its file in Explorer and choose **Refresh saved items**. Extract the app to a writable local folder to use Save.
+
 - The desktop retains up to 2,000 transfer rows and shows its display limit separately. Use the CLI for full reports. Keep queue and retry files private; they contain local paths.
 
 Build both EXEs from the same source with cargo build --release --locked --features desktop --bins. Opening an existing queue from the command line for review uses copycrate-desktop.exe --open-queue followed by the queue path. Source-only and design notes outside this page may describe older pilots or future features, not this release.

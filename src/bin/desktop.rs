@@ -2,7 +2,10 @@
 mod win {
     use copycrate::TRANSFER_STOPPED;
     use copycrate::exclude::Exclusions;
-    use copycrate::queue::{Queue, document};
+    use copycrate::presets::{
+        Entry as SavedPreset, Kind as PresetKind, Library as PresetLibrary, Preset,
+    };
+    use copycrate::queue::{Queue, check_entry_limit, document};
     use eframe::egui;
     use serde::Deserialize;
     use std::sync::Arc;
@@ -270,11 +273,132 @@ mod win {
         preview_details_open: bool,
         queue_message: Option<String>,
         queue_folder: Option<PathBuf>,
+        presets_open: bool,
+        preset_name: String,
+        saved_presets: Option<Vec<SavedPreset>>,
         recovery_report: Option<Arc<Vec<u8>>>,
         attempted_summary: Option<(usize, usize)>,
         stopped: bool,
     }
     impl Model {
+        fn refresh_presets(&mut self) {
+            match PresetLibrary::beside_executable().and_then(|library| library.list()) {
+                Ok(entries) => self.saved_presets = Some(entries),
+                Err(error) => {
+                    self.saved_presets = Some(Vec::new());
+                    self.queue_message = Some(format!("Cannot read saved presets: {error}"));
+                }
+            }
+        }
+
+        fn save_preset(&mut self, preset: Preset) {
+            match PresetLibrary::beside_executable()
+                .and_then(|library| library.save(&self.preset_name, preset))
+            {
+                Ok(()) => {
+                    self.preset_name.clear();
+                    self.queue_message = Some("Saved in FluxitPresets beside the app.".into());
+                    self.refresh_presets();
+                }
+                Err(error) => self.queue_message = Some(format!("Cannot save preset: {error}")),
+            }
+        }
+
+        fn apply_preset(&mut self, preset: Preset) -> Result<&'static str, &'static str> {
+            if self.run.is_some() {
+                return Err("stop or finish the current operation before changing the queue");
+            }
+            let mut queue = self.queue();
+            let message = match preset {
+                Preset::Destinations(paths) => {
+                    queue.destinations.clear();
+                    unique(&mut queue.destinations, paths);
+                    if queue.files.len().saturating_add(queue.destinations.len()) > 1000
+                        || check_entry_limit(&queue).is_err()
+                    {
+                        return Err("those destinations exceed the queue limit");
+                    }
+                    "Replaced the queue destinations. Preview before copying."
+                }
+                Preset::Exclusions(patterns) => {
+                    queue.exclude_names = patterns;
+                    "Replaced the queue exclusions. Preview before copying."
+                }
+            };
+            self.dests = queue.destinations;
+            self.exclude_names = queue.exclude_names;
+            self.exclusion_input.clear();
+            self.queue_edited();
+            Ok(message)
+        }
+
+        fn load_preset(&mut self, entry: &SavedPreset) {
+            self.queue_message = Some(
+                match PresetLibrary::beside_executable().and_then(|library| library.load(entry)) {
+                    Ok(preset) => match self.apply_preset(preset) {
+                        Ok(message) => message.into(),
+                        Err(error) => format!("Cannot apply preset: {error}"),
+                    },
+                    Err(error) => format!("Cannot read preset: {error}"),
+                },
+            );
+        }
+
+        fn preset_dialog(&mut self, ctx: &egui::Context) {
+            let dialog = egui::Modal::new(egui::Id::new("saved-presets-dialog")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.heading("Favorites and presets");
+                ui.label("Save destinations or exclusions only. Using a saved item replaces that part of this queue.");
+                ui.horizontal(|ui| {
+                    let label = ui.label("Preset name");
+                    ui.add(egui::TextEdit::singleline(&mut self.preset_name)
+                        .char_limit(64).desired_width(190.0)).labelled_by(label.id);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let named = !self.preset_name.trim().is_empty();
+                    if ui.add_enabled(named && !self.dests.is_empty(), egui::Button::new("Save destination favorite")).clicked() {
+                        self.save_preset(Preset::Destinations(self.dests.clone()));
+                    }
+                    if ui.add_enabled(named && !self.exclude_names.is_empty(), egui::Button::new("Save exclusion preset")).clicked() {
+                        self.save_preset(Preset::Exclusions(self.exclude_names.clone()));
+                    }
+                });
+                let mut load = None;
+                let entries = self.saved_presets.as_deref().unwrap_or_default();
+                if entries.is_empty() {
+                    ui.label("No saved favorites or presets.");
+                } else {
+                    egui::ScrollArea::vertical().id_salt("saved_presets").max_height(132.0).show(ui, |ui| {
+                        for (i, entry) in entries.iter().enumerate() {
+                            let action = match entry.kind {
+                                PresetKind::Destinations => "Use destinations",
+                                PresetKind::Exclusions => "Use exclusions",
+                            };
+                            if ui.push_id(i, |ui| ui.button(format!("{action}: {}", entry.name))).inner.clicked() {
+                                load = Some(entry.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(entry) = load {
+                    self.load_preset(&entry);
+                }
+                if let Some(message) = &self.queue_message {
+                    ui.label(message);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh saved items").clicked() {
+                        self.refresh_presets();
+                    }
+                    ui.button("Close favorites and presets").clicked()
+                }).inner
+            });
+            if dialog.inner || dialog.should_close() {
+                self.presets_open = false;
+            }
+        }
+
         fn accept_queue(&mut self, queue: Queue, path: &Path) {
             *self = Self {
                 files: queue.files,
@@ -791,6 +915,11 @@ mod win {
                     if removed {
                         self.queue_edited();
                     }
+                    if ui.button("Favorites and presets").clicked() {
+                        self.presets_open = true;
+                        self.queue_message = None;
+                        self.refresh_presets();
+                    }
                     let heading = format!("Exclusions ({})", self.exclude_names.len());
                     ui.collapsing(heading, |ui| {
                         ui.label("Skip matching names inside folders. Explicit source selections stay included.");
@@ -921,6 +1050,9 @@ mod win {
                     self.retry_one(id);
                 }
             });
+            if self.presets_open && !running {
+                self.preset_dialog(ctx);
+            }
         }
     }
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1047,6 +1179,53 @@ mod win {
             assert_eq!(preview.details[0].target, r"C:\Fixture\file-0.txt");
             assert_eq!(preview.details[0].reason, "Destination file already exists");
             assert_eq!(bounded_preview_text("1234", 3), "123...");
+        }
+
+        #[test]
+        fn presets_change_only_the_requested_dimension_and_invalidate_stale_preview() {
+            let source = PathBuf::from(r"C:\fixture\source");
+            let old = PathBuf::from(r"C:\fixture\old");
+            let new = PathBuf::from(r"C:\fixture\new");
+            let mut model = Model {
+                files: vec![source.clone()],
+                dests: vec![old],
+                exclude_names: vec!["*.old".into()],
+                preview: Some(PreviewSummary::default()),
+                recovery_report: Some(Arc::new(vec![1])),
+                ..Model::default()
+            };
+            model
+                .apply_preset(Preset::Destinations(vec![new.clone(), new.clone()]))
+                .unwrap();
+            assert_eq!(model.files, vec![source.clone()]);
+            assert_eq!(model.dests, vec![new.clone()]);
+            assert_eq!(model.exclude_names, ["*.old"]);
+            assert!(model.preview.is_none() && model.recovery_report.is_none());
+            model
+                .apply_preset(Preset::Exclusions(vec!["*.tmp".into()]))
+                .unwrap();
+            assert_eq!(model.files, vec![source]);
+            assert_eq!(model.dests, vec![new]);
+            assert_eq!(model.exclude_names, ["*.tmp"]);
+        }
+
+        #[test]
+        fn rejecting_a_preset_leaves_existing_queue_and_preview_intact() {
+            let mut model = Model {
+                files: vec![PathBuf::from(r"C:\fixture\files"); 1_000],
+                preview: Some(PreviewSummary::default()),
+                ..Model::default()
+            };
+            let before = model.queue();
+            assert!(
+                model
+                    .apply_preset(Preset::Destinations(vec![PathBuf::from(
+                        r"C:\fixture\dest"
+                    )]))
+                    .is_err()
+            );
+            assert_eq!(model.queue(), before);
+            assert!(model.preview.is_some());
         }
 
         #[test]
