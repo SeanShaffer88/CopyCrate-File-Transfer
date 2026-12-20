@@ -696,6 +696,36 @@ mod win {
                 Err(err) => format!("Cannot save queue: {err}"),
             });
         }
+        fn open_recovery_session(&mut self, path: &Path) {
+            if self.run.is_some() {
+                return;
+            }
+            match document::read_recovery_session(path) {
+                Ok((queue, prior)) => {
+                    self.accept_queue(queue, path);
+                    self.recovery_report = Some(Arc::new(prior));
+                    self.queue_message = Some("Recovery session opened for review. Use Retry unresolved to retry the prior failed rows.".into());
+                }
+                Err(err) => {
+                    self.queue_message = Some(format!("Cannot open recovery session: {err}"))
+                }
+            }
+        }
+
+        fn save_recovery_session(&mut self, path: &Path) {
+            if let Some(prior) = &self.recovery_report {
+                self.queue_message = Some(
+                    match document::write_new_recovery_session(path, self.queue(), prior) {
+                        Ok(()) => {
+                            "Saved a new recovery session with this queue and its retry report."
+                                .into()
+                        }
+                        Err(err) => format!("Cannot save recovery session: {err}"),
+                    },
+                );
+            }
+        }
+
         fn save_report(&mut self, path: &Path) {
             if let Some(report) = &self.recovery_report {
                 self.queue_message = Some(match document::write_new_retry_report(path, report) {
@@ -1177,6 +1207,21 @@ mod win {
                         {
                             self.load_retry_report(&path);
                         }
+                    });
+                    ui.collapsing("Recovery files", |ui| {
+                        ui.label("A recovery session keeps the queue and its last retry report in one file. Opening it does not copy files.");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Open recovery session").clicked()
+                                && let Some(path) = self.queue_dialog("Open recovery session").pick_file()
+                            {
+                                self.open_recovery_session(&path);
+                            }
+                            if ui.add_enabled(self.recovery_report.is_some(), egui::Button::new("Save new recovery session")).clicked()
+                                && let Some(path) = self.queue_dialog("Save new recovery session").set_file_name("recovery.json").save_file()
+                            {
+                                self.save_recovery_session(&path);
+                            }
+                        });
                     });
                     if let Some(message) = &self.queue_message {
                         ui.label(message);

@@ -258,6 +258,74 @@ pub mod document {
         write_new_bytes(path, &bytes)
     }
 
+    const MAX_RECOVERY_SESSION_BYTES: u64 = 16 * 1024 * 1024;
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecoverySession {
+        version: u8,
+        queue: Queue,
+        report: String,
+    }
+
+    fn validate_session(session: &RecoverySession) -> io::Result<()> {
+        if session.version != 1 {
+            return Err(invalid("unsupported recovery session version"));
+        }
+        if session.queue.files.is_empty() || session.queue.destinations.is_empty() {
+            return Err(invalid("the recovery session must contain a full queue"));
+        }
+        validate_intent(&session.queue)?;
+        let report: serde_json::Value = serde_json::from_str(&session.report)?;
+        if !matches!(report["schema"].as_u64(), Some(1 | 2))
+            || !report["rows"]
+                .as_array()
+                .is_some_and(|rows| (1..=100_000).contains(&rows.len()))
+        {
+            return Err(invalid(
+                "the recovery session does not contain a complete retry report",
+            ));
+        }
+        // The worker still checks every row, ID, kind, status and path against
+        // the freshly scanned plan before doing any transfer work.
+        Ok(())
+    }
+
+    pub fn read_recovery_session(path: &Path) -> io::Result<(Queue, Vec<u8>)> {
+        let bytes = read_bytes(
+            path,
+            MAX_RECOVERY_SESSION_BYTES,
+            "recovery session exceeds 16 MiB",
+        )?;
+        let saved: RecoverySession = serde_json::from_slice(&bytes)?;
+        validate_session(&saved)?;
+        Ok((saved.queue, saved.report.into_bytes()))
+    }
+
+    pub fn write_new_recovery_session(path: &Path, queue: Queue, prior: &[u8]) -> io::Result<()> {
+        if prior.len() as u64 >= MAX_RECOVERY_SESSION_BYTES {
+            return Err(invalid(
+                "this report is too large for a recovery session; save the queue and retry report separately",
+            ));
+        }
+        let session = RecoverySession {
+            version: 1,
+            queue,
+            report: std::str::from_utf8(prior)
+                .map_err(|_| invalid("the retry report is not UTF-8"))?
+                .to_owned(),
+        };
+        validate_session(&session)?;
+        let mut bytes = serde_json::to_vec(&session)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_RECOVERY_SESSION_BYTES {
+            return Err(invalid(
+                "recovery session exceeds 16 MiB; save the queue and retry report separately",
+            ));
+        }
+        write_new_bytes(path, &bytes)
+    }
+
     pub fn write_new_retry_report(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
             return Err(invalid("retry report is empty or exceeds 64 MiB"));
