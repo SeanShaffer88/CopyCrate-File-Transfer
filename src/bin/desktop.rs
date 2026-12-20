@@ -280,6 +280,7 @@ mod win {
         pending_jobs: Vec<PendingJob>,
         jobs_open: bool,
         advanced_open: bool,
+        close_while_busy: bool,
         sequence_on: bool,
         active_job: Option<String>,
         jobs_message: Option<String>,
@@ -1049,6 +1050,9 @@ mod win {
             }
         }
         fn notice(&mut self, n: Notice) {
+            if matches!(&n, Notice::Exit(_)) {
+                self.close_while_busy = false;
+            }
             if self.run.as_ref().is_some_and(|r| r.preview) {
                 self.preview_notice(n);
                 return;
@@ -1229,7 +1233,7 @@ mod win {
                 ctx.request_repaint_after(Duration::from_millis(40));
                 if ctx.input(|i| i.viewport().close_requested()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.error = Some("Stop or wait for the active queue before closing.".into());
+                    self.close_while_busy = true;
                 }
             }
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1282,6 +1286,9 @@ mod win {
                 }
                 if let Some(error) = &self.error {
                     ui.label(error);
+                }
+                if self.close_while_busy {
+                    ui.label("Stop or wait for the active queue before closing.");
                 }
                 if let Some(message) = &self.queue_message {
                     ui.label(message);

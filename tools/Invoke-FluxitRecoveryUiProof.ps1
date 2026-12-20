@@ -115,6 +115,7 @@ try{
  Click 'Retry unresolved'
  [void](Await {(Test-Path -LiteralPath $outA) -and (Hash $outA) -eq $aHash} 'Recovered file was not copied correctly.')
  Need ((Hash $outB) -eq $bHash -and [IO.File]::GetLastWriteTimeUtc($outB) -eq $stamp) 'The prior successful destination changed.'
+ [void](Await { $copy=Find $script:main 'Copy and verify' ([Windows.Automation.ControlType]::Button); if($copy -and $copy.Current.IsEnabled){$true} } 'Worker did not finish before close.')
  EndOwned
  Emit @{run=2;phase='PASS';nativeRecoverySaveOpen=$true;explicitRetry=$true;priorResultUnchanged=$true;desktop=$pins.'copycrate-desktop.exe';build=$os.CurrentBuildNumber}
 
