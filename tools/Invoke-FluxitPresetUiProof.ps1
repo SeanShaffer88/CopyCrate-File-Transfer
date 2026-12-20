@@ -142,7 +142,38 @@ try {
     Need ($targets.Count -eq 1 -and $targets[0].Name -eq 'keep.txt' -and (Hash $targets[0].FullName) -eq $keepHash) 'Copy did not use the saved destination and exclusion.'
     Need ((Get-ChildItem -LiteralPath $right -Force | Measure-Object).Count -eq 0 -and (Hash $keep) -eq $keepHash -and (Hash $skip) -eq $skipHash -and (Hash $favoritePath) -eq $favoriteHash -and (Hash $exclusionsPath) -eq $exclusionsHash) 'Source, alternate destination, or preset changed.'
     EndOwned
-    Report @{ phase='PASS'; build=$os.CurrentBuildNumber; desktop=$pinsObject.'copycrate-desktop.exe'; cli=$pinsObject.'copycrate.exe'; restart=$true; duplicateRefused=$true; invalidatedPreview=$true; verifiedCopy=$true }
+    StartOwned $queueA
+    $check = Await { FindOwned 'Keep both files on name conflicts' ([Windows.Automation.ControlType]::CheckBox) -Enabled } 'Missing Keep both toggle.'
+    $toggle = $null
+    Need ($check.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) 'No Keep both TogglePattern.'
+    $toggle.Toggle()
+    ClickOwned 'Preview transfer'
+    ExpectLabel 'Preview ready'
+    ExpectLabel 'Keep both: 1 alternate names selected in this preview.'
+    Need (@(Get-ChildItem -LiteralPath $left -File -Recurse).Count -eq 1) 'Preview wrote the alternate.'
+    ClickOwned 'Copy and verify'
+    ExpectLabel 'Finished'
+    $alternate = @(Get-ChildItem -LiteralPath $left -File -Recurse | Where-Object Name -eq 'keep (Fluxit 1).txt')
+    Need ($alternate.Count -eq 1 -and (Hash $alternate[0].FullName) -eq $keepHash -and (Hash $targets[0].FullName) -eq $keepHash) 'Keep both did not preserve the original destination.'
+    EndOwned
+    Report @{ phase='keep-both'; previewNonwriting=$true; originalPreserved=$true }
+
+    StartOwned $queueB
+    ClickOwned 'Queued jobs (0)'
+    for($i=1;$i -le 3;$i++) {
+        ClickOwned 'Add current queue to jobs'
+        ExpectLabel ("Queued jobs ($i)")
+    }
+    Need ((Get-ChildItem -LiteralPath $right -Force | Measure-Object).Count -eq 0) 'Queued job started without a request.'
+    ClickOwned 'Run queued jobs'
+    ClickOwned 'Close queued jobs'
+    ExpectLabel 'Finished with items to review'
+    ExpectLabel 'Queued jobs (1)'
+    $rightFiles = @(Get-ChildItem -LiteralPath $right -File -Recurse)
+    Need ($rightFiles.Count -eq 2) 'The first sequenced job did not finish before the second conflicted.'
+    Need ((Hash ($rightFiles | Where-Object Name -eq 'keep.txt').FullName) -eq $keepHash -and (Hash ($rightFiles | Where-Object Name -eq 'skip.tmp').FullName) -eq $skipHash) 'Sequenced copy data differed.'
+    EndOwned
+    Report @{ phase='PASS'; build=$os.CurrentBuildNumber; desktop=$pinsObject.'copycrate-desktop.exe'; cli=$pinsObject.'copycrate.exe'; restart=$true; duplicateRefused=$true; invalidatedPreview=$true; verifiedCopy=$true; keepBoth=$true; sequenceStopsOnConflict=$true }
 } catch {
     Report @{ phase='ERROR'; message=$_.Exception.Message; line=$_.InvocationInfo.ScriptLineNumber }
     throw

@@ -77,11 +77,21 @@ struct Args {
     /// Read and compare an existing file rather than reporting a conflict.
     #[arg(long)]
     accept_verified_existing: bool,
+    /// Copy conflicting ordinary files to an unused sibling name. Never replace files.
+    #[arg(long, conflicts_with_all = ["accept_verified_existing", "retry_failed"])]
+    keep_both: bool,
+    /// Limit combined destination writes to this many MiB per second.
+    #[arg(long, value_name = "MIB_PER_SEC", value_parser=clap::value_parser!(u32).range(1..=10_000))]
+    limit_mib: Option<u32>,
+    #[arg(skip)]
+    write_limit: Option<tokio::sync::Mutex<tokio::time::Instant>>,
 }
 #[derive(Clone, Serialize)]
 struct Job {
     source: PathBuf,
     target: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_target: Option<PathBuf>,
 }
 #[derive(Serialize)]
 struct Row {
@@ -510,6 +520,129 @@ fn target_key(path: &Path) -> PathBuf {
         path.to_owned()
     }
 }
+const ALTERNATE_LIMIT: u16 = 64;
+
+fn alternate_path(target: &Path, index: u16) -> Option<PathBuf> {
+    let limit = |name: &str| {
+        if cfg!(windows) {
+            name.encode_utf16().count()
+        } else {
+            name.len()
+        }
+    };
+    let stem = target.file_stem()?.to_str()?;
+    let ext = target
+        .extension()
+        .map(|ext| ext.to_str())
+        .unwrap_or(Some(""))?;
+    let suffix = if ext.is_empty() {
+        format!(" (Fluxit {index})")
+    } else {
+        format!(" (Fluxit {index}).{ext}")
+    };
+    let room = 255usize.checked_sub(limit(&suffix))?;
+    let mut name = String::new();
+    let mut used = 0;
+    for c in stem.chars() {
+        used += if cfg!(windows) {
+            c.len_utf16()
+        } else {
+            c.len_utf8()
+        };
+        if used > room {
+            break;
+        }
+        name.push(c);
+    }
+    if name.is_empty() {
+        return None;
+    }
+    name.push_str(&suffix);
+    Some(target.with_file_name(name))
+}
+
+fn job_paths(plan: &Plan) -> HashSet<PathBuf> {
+    plan.dirs
+        .iter()
+        .chain(&plan.files)
+        .flat_map(|job| [target_key(&job.target), target_key(&job.source)])
+        .collect()
+}
+
+async fn choose_alternates(plan: &mut Plan) -> usize {
+    use std::collections::HashMap;
+    let mut reserved = job_paths(plan);
+    let mut ordinary_parents = HashMap::new();
+    let mut renamed = 0;
+    for job in &mut plan.files {
+        let Some(parent) = job.target.parent() else {
+            continue;
+        };
+        let safe_parent = match ordinary_parents.get(parent) {
+            Some(&ok) => ok,
+            None => {
+                let ok = local_path(parent).await.is_ok()
+                    && fs::symlink_metadata(parent)
+                        .await
+                        .is_ok_and(|meta| ordinary(&meta) && meta.is_dir());
+                ordinary_parents.insert(parent.to_owned(), ok);
+                ok
+            }
+        };
+        if !safe_parent
+            || !fs::symlink_metadata(&job.target)
+                .await
+                .is_ok_and(|m| ordinary(&m) && m.is_file())
+        {
+            continue;
+        }
+        for index in 1..=ALTERNATE_LIMIT {
+            let Some(candidate) = alternate_path(&job.target, index) else {
+                break;
+            };
+            let key = target_key(&candidate);
+            if reserved.contains(&key) {
+                continue;
+            }
+            match fs::symlink_metadata(&candidate).await {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    reserved.insert(key);
+                    job.requested_target = Some(std::mem::replace(&mut job.target, candidate));
+                    renamed += 1;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    renamed
+}
+
+fn accept_recorded_target(
+    job: &mut Job,
+    row: &PriorRow,
+    directory: bool,
+    reserved: &mut HashSet<PathBuf>,
+) -> bool {
+    let Some(original) = &row.requested_target else {
+        return row.target.as_os_str() == job.target.as_os_str();
+    };
+    if directory
+        || original.as_os_str() != job.target.as_os_str()
+        || !(1..=ALTERNATE_LIMIT).any(|i| {
+            alternate_path(original, i)
+                .is_some_and(|path| path.as_os_str() == row.target.as_os_str())
+        })
+        || !reserved.insert(target_key(&row.target))
+    {
+        return false;
+    }
+    job.requested_target = Some(original.clone());
+    job.target = row.target.clone();
+    true
+}
+
 struct Plan {
     files: Vec<Job>,
     dirs: Vec<Job>,
@@ -594,6 +727,7 @@ async fn plan(queue: Queue, exclusions: &exclude::Exclusions) -> io::Result<Plan
                 let j = Job {
                     source: path.clone(),
                     target,
+                    requested_target: None,
                 };
                 if m.is_dir() {
                     plan.dirs.push(j);
@@ -937,6 +1071,22 @@ async fn transfer(
         if n == 0 {
             break;
         }
+        if let Some(limit) = &a.write_limit {
+            let mut next = limit.lock().await;
+            control.wait().await?;
+            let rate = u64::from(a.limit_mib.expect("limit configured")) * 1024 * 1024;
+            let delay = Duration::from_secs_f64(n as f64 / rate as f64);
+            let end = (*next).max(tokio::time::Instant::now()) + delay;
+            // Pace the combined worker feed, with cooperative stop/pause checks.
+            while let Some(left) = end.checked_duration_since(tokio::time::Instant::now()) {
+                if left.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(left.min(Duration::from_millis(100))).await;
+                control.wait().await?;
+            }
+            *next = tokio::time::Instant::now();
+        }
         target.write_all(&buffer[..n]).await?;
         bytes += n as u64;
         h.update(&buffer[..n]);
@@ -1207,6 +1357,8 @@ struct PriorRow {
     id: usize,
     source: PathBuf,
     target: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_target: Option<PathBuf>,
     status: String,
     bytes: u64,
     #[serde(deserialize_with = "required_nullable")]
@@ -1224,7 +1376,7 @@ where
     Option::deserialize(deserializer)
 }
 
-async fn read_retry(path: &Path, plan: &Plan) -> io::Result<PriorReport> {
+async fn read_retry(path: &Path, plan: &mut Plan) -> io::Result<PriorReport> {
     const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
     let reader = fs::File::open(path).await?;
     let info = reader.metadata().await?;
@@ -1265,20 +1417,22 @@ async fn read_retry(path: &Path, plan: &Plan) -> io::Result<PriorReport> {
             "retry report length does not match the current plan",
         ));
     }
+    let mut reserved = job_paths(plan);
+    let directories = plan.dirs.len();
     for (id, (job, row)) in plan
         .dirs
-        .iter()
-        .chain(&plan.files)
+        .iter_mut()
+        .chain(&mut plan.files)
         .zip(&report.rows)
         .enumerate()
     {
         if row.id != id
             || row.source.as_os_str() != job.source.as_os_str()
-            || row.target.as_os_str() != job.target.as_os_str()
+            || !accept_recorded_target(job, row, id < directories, &mut reserved)
         {
             return Err(invalid("retry report rows do not match the current plan"));
         }
-        let directory = id < plan.dirs.len();
+        let directory = id < directories;
         if (row.kind == EntryKind::Directory) != directory {
             return Err(invalid(
                 "retry report entry kind does not match the current plan",
@@ -1369,12 +1523,20 @@ async fn execute(mut args: Args) -> Result<bool, Box<dyn std::error::Error>> {
     } else {
         &args.exclude_name
     })?;
-    let plan = plan(queue, &exclusions).await?;
+    let mut plan = plan(queue, &exclusions).await?;
+    if args.limit_mib.is_some() {
+        args.write_limit = Some(tokio::sync::Mutex::new(tokio::time::Instant::now()));
+    }
+    let renamed = if args.keep_both {
+        choose_alternates(&mut plan).await
+    } else {
+        0
+    };
     if args.progress_json {
         progress::emit(
             true,
             "scan-end",
-            serde_json::json!({"files":plan.files.len(),"directories":plan.dirs.len(),"excluded":plan.excluded}),
+            serde_json::json!({"files":plan.files.len(),"directories":plan.dirs.len(),"excluded":plan.excluded,"renamed":renamed}),
         );
     } else if plan.excluded > 0 {
         eprintln!("CopyCrate: excluded {} source entries", plan.excluded);
@@ -1383,7 +1545,7 @@ async fn execute(mut args: Args) -> Result<bool, Box<dyn std::error::Error>> {
         return Ok(preview(plan, &args).await?);
     }
     let retry = if let Some(path) = args.retry_failed.take() {
-        let prior = read_retry(&path, &plan).await?;
+        let prior = read_retry(&path, &mut plan).await?;
         let eligible = prior
             .rows
             .iter()
@@ -1505,6 +1667,7 @@ async fn stop_discards_staged_copy_without_committing_it() {
         &Job {
             source: source.clone(),
             target: target.clone(),
+            requested_target: None,
         },
         (7, blake3::hash(b"correct")),
         Control {
