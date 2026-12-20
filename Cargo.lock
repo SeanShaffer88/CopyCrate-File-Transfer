@@ -694,11 +694,13 @@ dependencies = [
  "blake3",
  "clap",
  "eframe",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "windows",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 
 Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycrate-desktop.exe. The desktop starts that exact adjacent CLI without a command shell. There is no installer, automatic Explorer registration, or online service.
 
-Start in **From** and **To**. **Advanced** holds saved queues and jobs, presets, recovery files, exclusions, and the write limit. Active options and results stay visible when Advanced closes. Retry unresolved remains in Results.
+Start in **From** and **To**. **Advanced** holds saved queues and jobs, presets, recovery files, exclusions, and the write limit. Active options and results stay visible when Advanced closes. Preview transfer, Copy and verify, Advanced, and Retry unresolved stay at the top while the queue, expanded conflicts, and results scroll below. Advanced has a fixed close button. The application fits a normal window inside the available Windows work area when the monitor or scaling changes.
 
 - **Preview transfer** reads the plan without creating transfer files or folders. Expand **Show conflicts and blocked items** for up to 50 examples. Save the CLI preview report for a full list. Changing queue fields clears an old preview.
 - **Copy and verify** scans the current queue again. A destination name conflict is reported rather than overwritten.

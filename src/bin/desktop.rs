@@ -1,4 +1,8 @@
 #[cfg(windows)]
+#[path = "desktop/window_fit.rs"]
+mod window_fit;
+
+#[cfg(windows)]
 mod win {
     use copycrate::exclude::Exclusions;
     use copycrate::presets::{
@@ -290,6 +294,7 @@ mod win {
         exclusion_input: String,
         keep_both: bool,
         limit_mib: u32,
+        window_fit: super::window_fit::WindowFit,
         excluded: usize,
         run: Option<Running>,
         rows: BTreeMap<usize, Row>,
@@ -527,8 +532,20 @@ mod win {
 
         fn advanced_dialog(&mut self, ctx: &egui::Context) {
             let modal = egui::Modal::new(egui::Id::new("advanced-transfer-options")).show(ctx, |ui| {
-                ui.set_max_width(510.0);
-                ui.heading("Advanced");
+                let available = ctx.content_rect().size();
+                let width = (available.x - 36.0).clamp(280.0, 510.0);
+                ui.set_width(width);
+                let close = ui.horizontal(|ui| {
+                    ui.heading("Advanced");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.button("Close advanced").clicked()
+                    }).inner
+                }).inner;
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("advanced-body")
+                    .max_height((available.y - 80.0).max(135.0))
+                    .show(ui, |ui| {
                 ui.label("Saved jobs, recovery files, and transfer limits.");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(format!("Queued jobs ({})", self.pending_jobs.len())).clicked() {
@@ -627,8 +644,8 @@ mod win {
                 if let Some(message) = &self.queue_message {
                     ui.label(message);
                 }
-                ui.separator();
-                ui.button("Close advanced").clicked()
+                    });
+                close
             });
             if modal.inner || modal.should_close() {
                 self.advanced_open = false;
@@ -1214,7 +1231,8 @@ mod win {
             .inner
     }
     impl eframe::App for Model {
-        fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+            self.window_fit.observe(ctx, frame);
             for _ in 0..512 {
                 let Some(run) = &self.run else {
                     break;
@@ -1236,10 +1254,52 @@ mod win {
                     self.close_while_busy = true;
                 }
             }
+            egui::TopBottomPanel::top("transfer-actions").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Fluxit");
+                    ui.label("Verified local copies");
+                });
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let ready = !self.files.is_empty() && !self.dests.is_empty();
+                        let preview =
+                            egui::Button::new("Preview transfer").min_size(egui::vec2(125.0, 34.0));
+                        if ui.add_enabled(ready, preview).clicked() {
+                            self.launch_preview();
+                        }
+                        let copy =
+                            egui::Button::new(egui::RichText::new("Copy and verify").strong())
+                                .min_size(egui::vec2(140.0, 34.0));
+                        if ui.add_enabled(ready, copy).clicked() {
+                            self.launch(self.queue(), false);
+                        }
+                        if ui.button("Advanced").clicked() {
+                            self.advanced_open = true;
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let retry_ready = !running
+                        && !self.files.is_empty()
+                        && !self.dests.is_empty()
+                        && self.recovery_report.is_some();
+                    if ui
+                        .add_enabled(retry_ready, egui::Button::new("Retry unresolved"))
+                        .clicked()
+                        && let Some(report) = self.recovery_report.clone()
+                    {
+                        self.retry_report(report);
+                    }
+                    if self.saved_session_for_review {
+                        ui.strong("Saved results ready for retry");
+                    }
+                });
+            });
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading("Fluxit");
-                ui.label("Verified local copies. Existing files are never overwritten.");
-                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("workspace-body")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(if self.status.is_empty() {
                         "Ready"
@@ -1341,22 +1401,6 @@ mod win {
                     if removed {
                         self.queue_edited();
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        let ready = !self.files.is_empty() && !self.dests.is_empty();
-                        let preview = egui::Button::new("Preview transfer")
-                            .min_size(egui::vec2(125.0, 34.0));
-                        if ui.add_enabled(ready, preview).clicked() {
-                            self.launch_preview();
-                        }
-                        let copy = egui::Button::new(egui::RichText::new("Copy and verify").strong())
-                            .min_size(egui::vec2(140.0, 34.0));
-                        if ui.add_enabled(ready, copy).clicked() {
-                            self.launch(self.queue(), false);
-                        }
-                        if ui.button("Advanced").clicked() {
-                            self.advanced_open = true;
-                        }
-                    });
                 });
                 if !self.pending_jobs.is_empty() || self.active_job.is_some() {
                     ui.horizontal_wrapped(|ui| {
@@ -1443,18 +1487,7 @@ mod win {
                     .count();
                 ui.heading("Results");
                 ui.horizontal_wrapped(|ui| {
-                    let retry_ready = !running
-                        && !self.files.is_empty()
-                        && !self.dests.is_empty()
-                        && self.recovery_report.is_some();
-                    if ui.add_enabled(retry_ready, egui::Button::new("Retry unresolved")).clicked()
-                        && let Some(report) = self.recovery_report.clone()
-                    {
-                        self.retry_report(report);
-                    }
-                    if self.saved_session_for_review {
-                        ui.strong("Saved results ready for retry");
-                    } else if self.preview.is_some() {
+                    if self.preview.is_some() {
                         ui.strong(format!("Previous transfer results needing attention: {attention}"));
                     } else {
                         ui.strong(format!("Attention needed: {attention}"));
@@ -1464,9 +1497,6 @@ mod win {
                 if self.omitted_rows>0 {ui.label(format!("{} more completed rows not shown. To keep every result, run the CLI with a report.",self.omitted_rows));}
                 let mut retry = None;
                 let mut skip = None;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
                         let mut shown=0;
                     for (id,row) in &self.rows {
                             if self.failed_only && !matches!(row.state.as_str(), "Needs attention" | "Skipped") {
@@ -1499,13 +1529,14 @@ mod win {
                                 }
                             });
                         }
-                    });
+
                 if let Some(id) = skip {
                     self.skip_one(id);
                 }
                 if let Some(id) = retry {
                     self.retry_one(id);
                 }
+                    });
             });
             if self.advanced_open && !running {
                 self.advanced_dialog(ctx);
@@ -1599,7 +1630,7 @@ mod win {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([780.0, 540.0])
-                .with_min_inner_size([650.0, 480.0]),
+                .with_min_inner_size([420.0, 285.0]),
             ..Default::default()
         };
         eframe::run_native(
