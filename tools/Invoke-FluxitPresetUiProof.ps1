@@ -88,15 +88,13 @@ try {
     }
     function SetPresetName {
         $editor = Await { FindOwned 'Preset name' ([Windows.Automation.ControlType]::Edit) -Enabled } 'Missing named preset editor.'
-        $value = $null
-        if ($editor.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$value) -and !$value.Current.IsReadOnly) {
-            $value.SetValue('Daily')
-        } else {
-            $editor.SetFocus()
+        $editor.SetFocus()
+        $null = Await {
             $focused = [Windows.Automation.AutomationElement]::FocusedElement
-            Need ($focused.Current.ProcessId -eq $script:app.Id -and $focused.Current.Name -eq 'Preset name') 'Preset editor did not take focus.'
-            [Windows.Forms.SendKeys]::SendWait('Daily')
-        }
+            $focused.Current.ProcessId -eq $script:app.Id -and $focused.Current.Name -eq 'Preset name'
+        } 'Preset editor did not take focus.'
+        # Use real typing for the eframe editor, not the UIA Value setter.
+        [Windows.Forms.SendKeys]::SendWait('Daily')
     }
     StartOwned $queueA
     $catalog = Join-Path $bin 'FluxitPresets'

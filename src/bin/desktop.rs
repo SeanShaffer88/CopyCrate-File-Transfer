@@ -765,7 +765,9 @@ mod win {
                         if button.clicked() {
                             remove = Some(i);
                         }
-                        ui.label(path.display().to_string());
+                        let label = path.display().to_string();
+                        ui.add(egui::Label::new(&label).truncate())
+                            .on_hover_text(&label);
                     });
                 }
                 if let Some(i) = remove {
