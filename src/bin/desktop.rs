@@ -1729,10 +1729,37 @@ mod win {
                 .with_min_inner_size([420.0, 285.0]),
             ..Default::default()
         };
+        #[cfg(feature = "desktop-dx12-pilot")]
+        let options = {
+            use eframe::{egui_wgpu, wgpu};
+            let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
+            setup.instance_descriptor.backends = wgpu::Backends::DX12;
+            setup
+                .instance_descriptor
+                .backend_options
+                .dx12
+                .shader_compiler = wgpu::Dx12Compiler::Fxc;
+            eframe::NativeOptions {
+                renderer: eframe::Renderer::Wgpu,
+                wgpu_options: egui_wgpu::WgpuConfiguration {
+                    wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
+                    ..Default::default()
+                },
+                ..options
+            }
+        };
         eframe::run_native(
             "Fluxit",
             options,
             Box::new(move |creation| {
+                #[cfg(feature = "desktop-dx12-pilot")]
+                if let Some(state) = &creation.wgpu_render_state {
+                    let adapter = state.adapter.get_info();
+                    eprintln!(
+                        "FLUXIT_DX12 backend={:?} type={:?}",
+                        adapter.backend, adapter.device_type
+                    );
+                }
                 let mut style = (*creation.egui_ctx.style()).clone();
                 for size in style.text_styles.values_mut() {
                     size.size *= 1.12;
