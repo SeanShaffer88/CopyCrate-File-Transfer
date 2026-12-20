@@ -121,7 +121,7 @@ async fn proof(fixture: &Path, fault: Fault) -> io::Result<()> {
     let source = fs::File::open(&input).await?;
     let initial = source.metadata().await?.modified()?;
     let events = (false, 0, 0, "native-proof");
-    let expected = hash(&input, None, events).await?;
+    let expected = hash(&input, Control::default(), events).await?;
     let staging_dir = tempfile::Builder::new()
         .prefix(".copycrate-native-")
         .tempdir_in(&parent)?;
@@ -157,9 +157,10 @@ async fn proof(fixture: &Path, fault: Fault) -> io::Result<()> {
             target: final_path,
         },
         expected,
-        None,
+        Control::default(),
         (false, 0, 0),
         (&source, initial),
+        None,
     )
     .await
 }

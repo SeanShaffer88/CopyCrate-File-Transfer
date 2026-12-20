@@ -1,7 +1,12 @@
 #[cfg(all(test, windows))]
 mod native_copy_proof;
+#[cfg(windows)]
+mod origin;
 
 use clap::Parser;
+use copycrate::TRANSFER_STOPPED;
+use copycrate::exclude;
+use copycrate::queue::{MAX_QUEUE_BYTES, Queue, check_entry_limit, check_user_path, parse_queue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -19,6 +24,10 @@ use tokio::{
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum ReportFormat {
     Json,
+    /// Save a full transfer report for a later failed-row retry.
+    RetryJson,
+    /// Save an updated full report after retrying failures.
+    RetryNextJson,
     Csv,
     Html,
 }
@@ -27,13 +36,26 @@ enum ReportFormat {
 #[command(about = "Copy files without overwriting existing data", version)]
 struct Args {
     /// JSON queue with files and existing destination directories.
-    queue: PathBuf,
+    #[arg(required_unless_present = "sources", conflicts_with_all = ["sources", "destinations"])]
+    queue: Option<PathBuf>,
+    /// Absolute file or directory path. Repeat for each source.
+    #[arg(long = "source", value_name = "PATH", requires = "destinations")]
+    sources: Vec<PathBuf>,
+    /// Existing absolute destination directory. Repeat for each destination.
+    #[arg(long = "destination", value_name = "DIR", requires = "sources")]
+    destinations: Vec<PathBuf>,
     /// Format of the report printed to stdout.
     #[arg(long, value_enum, default_value = "json")]
     report: ReportFormat,
     /// Write opt-in JSON-lines progress events to standard error.
     #[arg(long)]
     progress_json: bool,
+    /// Inspect the plan without creating or hashing transfer files.
+    #[arg(long, conflicts_with_all = ["pause_file", "stop_file", "preserve_origin_marker", "accept_verified_existing"])]
+    preview: bool,
+    /// Retry failed rows from a complete prior retry report.
+    #[arg(long, value_name = "REPORT.json", conflicts_with = "preview")]
+    retry_failed: Option<PathBuf>,
     /// Maximum simultaneous transfers.
     #[arg(long,default_value="4",value_parser=clap::value_parser!(u8).range(1..=32))]
     workers: u8,
@@ -43,15 +65,18 @@ struct Args {
     /// While this marker exists, workers pause between chunks. Remove it to resume.
     #[arg(long)]
     pause_file: Option<PathBuf>,
+    /// Stop safely when this marker appears. Keep finished transfers.
+    #[arg(long)]
+    stop_file: Option<PathBuf>,
+    /// Experimental: preserve and verify a Windows origin marker on new NTFS copies.
+    #[arg(long, conflicts_with = "accept_verified_existing")]
+    preserve_origin_marker: bool,
+    /// Skip matching files or folders inside a selected source folder. Repeatable.
+    #[arg(long, value_name = "PATTERN")]
+    exclude_name: Vec<String>,
     /// Read and compare an existing file rather than reporting a conflict.
     #[arg(long)]
     accept_verified_existing: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Queue {
-    files: Vec<PathBuf>,
-    destinations: Vec<PathBuf>,
 }
 #[derive(Clone, Serialize)]
 struct Job {
@@ -163,67 +188,6 @@ fn ordinary(m: &std::fs::Metadata) -> bool {
     !m.file_type().is_symlink()
 }
 #[cfg(windows)]
-fn check_user_path(path: &Path) -> io::Result<()> {
-    use std::path::{Component, Prefix};
-    let mut components = path.components();
-    if !matches!(components.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
-        || !matches!(components.next(), Some(Component::RootDir))
-    {
-        return Err(invalid(
-            "use an absolute local drive path (not UNC or a device namespace)",
-        ));
-    }
-    for segment in path
-        .to_str()
-        .ok_or_else(|| invalid("expected a Unicode path"))?[3..]
-        .split(['\\', '/'])
-        .filter(|s| !s.is_empty())
-    {
-        let base = segment
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(' ')
-            .to_ascii_uppercase();
-        let reserved = matches!(
-            base.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || ["COM", "LPT"].iter().any(|p| {
-            matches!(
-                base.strip_prefix(p),
-                Some(
-                    "0" | "1"
-                        | "2"
-                        | "3"
-                        | "4"
-                        | "5"
-                        | "6"
-                        | "7"
-                        | "8"
-                        | "9"
-                        | "\u{00b9}"
-                        | "\u{00b2}"
-                        | "\u{00b3}"
-                )
-            )
-        });
-        if reserved
-            || segment.ends_with([' ', '.'])
-            || segment
-                .chars()
-                .any(|c| c.is_control() || "<>:\"|?*".contains(c))
-        {
-            return Err(invalid("ambiguous or unsupported Windows path component"));
-        }
-    }
-    Ok(())
-}
-#[cfg(not(windows))]
-fn check_user_path(_: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(windows)]
 fn volume_from_handle(file: &std::fs::File) -> io::Result<(Vec<u16>, u32)> {
     use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr};
 
@@ -323,7 +287,14 @@ fn stream_search_failure_requires_known_read_only_streamless_volume() {
     assert!(stream_search_failure(io::Error::from_raw_os_error(38), || panic!()).is_ok());
 }
 #[cfg(windows)]
-fn ensure_no_named_streams(path: &Path) -> io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamProfile {
+    Plain,
+    OriginMarker,
+}
+
+#[cfg(windows)]
+fn inspect_streams(path: &Path) -> io::Result<StreamProfile> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt};
     #[repr(C)]
     struct Data {
@@ -350,29 +321,58 @@ fn ensure_no_named_streams(path: &Path) -> io::Result<()> {
         bytes: 0,
         name: [0; 296],
     };
-    // The string is NUL-terminated, and the output buffer has WIN32_FIND_STREAM_DATA layout.
+    // The string is NUL-terminated and the writable buffer has WIN32_FIND_STREAM_DATA layout.
     let handle = unsafe { FindFirstStreamW(wide_path.as_ptr(), 0, &mut data, 0) };
     if handle as isize == -1 {
         return stream_search_failure(io::Error::last_os_error(), || {
             read_only_cdfs_without_streams(path)
-        });
+        })
+        .map(|()| StreamProfile::Plain);
     }
-    let first = data.name.split(|u| *u == 0).next().unwrap_or_default();
-    let default = "::$DATA".encode_utf16().collect::<Vec<_>>();
-    let result = if first != default || unsafe { FindNextStreamW(handle, &mut data) } != 0 {
-        Err(invalid("named streams are not supported"))
-    } else {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() == Some(38) {
-            Ok(())
-        } else {
-            Err(e)
+    let result = (|| {
+        let mut seen_default = false;
+        let mut seen_origin = false;
+        loop {
+            let name = data.name.split(|u| *u == 0).next().unwrap_or_default();
+            let name = String::from_utf16_lossy(name);
+            if name == "::$DATA" && !seen_default {
+                seen_default = true;
+            } else if name.eq_ignore_ascii_case(":Zone.Identifier:$DATA") && !seen_origin {
+                seen_origin = true;
+            } else {
+                return Err(invalid(
+                    "named streams are not supported. This item was left unchanged.",
+                ));
+            }
+            // Unknown or duplicate streams are refused immediately, so at most two are accepted.
+            if unsafe { FindNextStreamW(handle, &mut data) } == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(38) {
+                    return Err(err);
+                }
+                break;
+            }
         }
-    };
+        if seen_origin {
+            Ok(StreamProfile::OriginMarker)
+        } else {
+            Ok(StreamProfile::Plain)
+        }
+    })();
     unsafe {
         FindClose(handle);
     }
     result
+}
+
+#[cfg(windows)]
+fn ensure_no_named_streams(path: &Path) -> io::Result<()> {
+    match inspect_streams(path)? {
+        StreamProfile::Plain => Ok(()),
+        StreamProfile::OriginMarker => Err(invalid(
+            "Windows origin marker (Zone.Identifier) cannot be preserved. This item was left unchanged.",
+        )),
+    }
 }
 async fn check_streams(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
@@ -513,20 +513,21 @@ fn target_key(path: &Path) -> PathBuf {
 struct Plan {
     files: Vec<Job>,
     dirs: Vec<Job>,
+    excluded: usize,
 }
-async fn plan(queue: Queue) -> io::Result<Plan> {
+async fn plan(queue: Queue, exclusions: &exclude::Exclusions) -> io::Result<Plan> {
     if queue.files.is_empty() || queue.destinations.is_empty() {
         return Err(invalid(
             "supply one or more source paths and destination directories",
         ));
     }
-    if queue.files.len().saturating_mul(queue.destinations.len()) > 100_000 {
-        return Err(invalid("queue exceeds 100,000 entries"));
-    }
+    check_entry_limit(&queue)?;
     let mut plan = Plan {
         files: Vec::new(),
         dirs: Vec::new(),
+        excluded: 0,
     };
+    let mut scanned = 0;
     let mut roots = Vec::new();
     let mut root_keys = HashSet::new();
     let mut paths = HashSet::new();
@@ -565,8 +566,19 @@ async fn plan(queue: Queue) -> io::Result<Plan> {
                 ));
             }
             if m.is_dir() {
-                check_storage_profile(&m)?;
-                check_streams(&path).await?;
+                let checked = match check_storage_profile(&m) {
+                    Ok(()) => check_streams(&path).await,
+                    Err(err) => Err(err),
+                };
+                checked.map_err(|err| {
+                    let label = path.to_string_lossy();
+                    let label = label.strip_prefix(r"\\?\").unwrap_or(&label);
+                    let label: String = label.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+                    io::Error::new(
+                        err.kind(),
+                        format!("Source folder \"{label}\" blocks this queue. No transfers started. Reason: {err}"),
+                    )
+                })?;
             }
             for root in &roots {
                 let target = root.join(&rel);
@@ -593,13 +605,23 @@ async fn plan(queue: Queue) -> io::Result<Plan> {
                 let mut entries = fs::read_dir(&path).await?;
                 let mut batch = Vec::new();
                 while let Some(entry) = entries.next_entry().await? {
+                    let name = entry.file_name();
+                    if exclusions.active() {
+                        scanned += 1;
+                        if scanned > 100_000 {
+                            return Err(invalid("exclusion scan exceeds 100,000 entries"));
+                        }
+                        if exclusions.matches(&name) {
+                            plan.excluded += 1;
+                            continue;
+                        }
+                    }
                     if (stack.len() + batch.len() + 1).saturating_mul(roots.len()) + paths.len()
                         > 100_000
                     {
                         return Err(invalid("queue exceeds 100,000 entries"));
                     }
                     let child = entry.path();
-                    let name = entry.file_name();
                     #[cfg(windows)]
                     {
                         let check = PathBuf::from("C:\\").join(&name);
@@ -615,14 +637,144 @@ async fn plan(queue: Queue) -> io::Result<Plan> {
     }
     Ok(plan)
 }
+#[derive(Clone, Copy)]
+enum PreviewParent {
+    Existing,
+    Pending,
+    Blocked,
+}
+
+async fn preview_target(
+    job: &Job,
+    directory: bool,
+    parent: PreviewParent,
+) -> io::Result<(&'static str, PreviewParent)> {
+    if matches!(parent, PreviewParent::Blocked) {
+        return Err(invalid("a destination parent is blocked"));
+    }
+
+    // Check source properties without reading or hashing its bytes.
+    if !directory {
+        let meta = fs::symlink_metadata(&job.source).await?;
+        if !ordinary(&meta) || !meta.is_file() {
+            return Err(invalid("source is no longer an ordinary file"));
+        }
+        check_storage_profile(&meta)?;
+        check_streams(&job.source).await?;
+    }
+
+    if matches!(parent, PreviewParent::Pending) {
+        // Do not inspect a child beneath a parent that is not on disk.
+        return Ok((
+            if directory {
+                "preview-would-create-after-parent"
+            } else {
+                "preview-would-copy-after-parent"
+            },
+            PreviewParent::Pending,
+        ));
+    }
+
+    match fs::symlink_metadata(&job.target).await {
+        Ok(meta) if directory && ordinary(&meta) && meta.is_dir() => {
+            check_storage_profile(&meta)?;
+            Ok(("preview-existing-directory", PreviewParent::Existing))
+        }
+        Ok(meta) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            if !ordinary(&meta) {
+                "destination is a link or reparse point"
+            } else if !directory && meta.is_file() {
+                "destination file already exists; contents were not verified"
+            } else {
+                "destination exists with a different entry type"
+            },
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((
+            if directory {
+                "preview-would-create-directory"
+            } else {
+                "preview-would-copy"
+            },
+            PreviewParent::Pending,
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+async fn preview(plan: Plan, args: &Args) -> io::Result<bool> {
+    use std::collections::HashMap;
+    let mut parents = HashMap::new();
+    let mut rows = Vec::with_capacity(plan.dirs.len() + plan.files.len());
+    // The transfer plan lists each directory before its own descendants.
+    let entries = plan
+        .dirs
+        .into_iter()
+        .map(|job| (true, job))
+        .chain(plan.files.into_iter().map(|job| (false, job)));
+    for (id, (directory, job)) in entries.enumerate() {
+        let parent = job
+            .target
+            .parent()
+            .ok_or_else(|| invalid("missing destination parent"))?;
+        let parent_key = target_key(parent);
+        let result = match parents.get(&parent_key).copied() {
+            Some(PreviewParent::Blocked) => Err(invalid("a destination parent is blocked")),
+            Some(state) => preview_target(&job, directory, state).await,
+            None => match fs::symlink_metadata(parent).await {
+                Ok(meta) if ordinary(&meta) && meta.is_dir() => {
+                    match check_storage_profile(&meta) {
+                        Ok(()) => {
+                            parents.insert(parent_key, PreviewParent::Existing);
+                            preview_target(&job, directory, PreviewParent::Existing).await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(_) => Err(invalid("destination root is not an ordinary directory")),
+                Err(e) => Err(e),
+            },
+        };
+        let (status, state, error) = match result {
+            Ok((status, state)) => (status, state, None),
+            Err(e) => (
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    "preview-conflict"
+                } else {
+                    "preview-blocked"
+                },
+                PreviewParent::Blocked,
+                Some(e.to_string()),
+            ),
+        };
+        if directory {
+            parents.insert(target_key(&job.target), state);
+        }
+        let row = Row {
+            id,
+            job,
+            status,
+            bytes: 0,
+            blake3: None,
+            attempts: 0,
+            error,
+        };
+        progress::emit(args.progress_json, "preview-row", &row);
+        rows.push(row);
+    }
+    let clean = rows.iter().all(|r| r.error.is_none());
+    output(&rows, args.report)?;
+    Ok(clean)
+}
 async fn create_dir(j: &Job, args: &Args) -> io::Result<&'static str> {
-    wait(args.pause_file.as_deref()).await?;
+    Control::from(args).wait().await?;
     let parent = j
         .target
         .parent()
         .ok_or_else(|| invalid("missing destination parent"))?;
     local_path(parent).await?;
     check_storage_profile(&fs::symlink_metadata(parent).await?)?;
+    Control::from(args).wait().await?;
     match fs::create_dir(&j.target).await {
         Ok(()) => Ok("created-directory"),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -638,21 +790,45 @@ async fn create_dir(j: &Job, args: &Args) -> io::Result<&'static str> {
     }
 }
 
-async fn wait(pause: Option<&Path>) -> io::Result<()> {
-    if let Some(p) = pause {
+#[derive(Clone, Copy, Default)]
+struct Control<'a> {
+    pause: Option<&'a Path>,
+    stop: Option<&'a Path>,
+}
+
+impl<'a> From<&'a Args> for Control<'a> {
+    fn from(args: &'a Args) -> Self {
+        Self {
+            pause: args.pause_file.as_deref(),
+            stop: args.stop_file.as_deref(),
+        }
+    }
+}
+
+impl Control<'_> {
+    async fn wait(self) -> io::Result<()> {
         loop {
-            match fs::symlink_metadata(p).await {
-                Ok(_) => tokio::time::sleep(Duration::from_millis(150)).await,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) => return Err(e),
+            if let Some(stop) = self.stop {
+                match fs::symlink_metadata(stop).await {
+                    Ok(_) => return Err(io::Error::other(TRANSFER_STOPPED)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            match self.pause {
+                None => return Ok(()),
+                Some(pause) => match fs::symlink_metadata(pause).await {
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(150)).await,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                },
             }
         }
     }
-    Ok(())
 }
 async fn hash(
     path: &Path,
-    pause: Option<&Path>,
+    control: Control<'_>,
     event: (bool, usize, u8, &'static str),
 ) -> io::Result<(u64, blake3::Hash)> {
     let m = fs::symlink_metadata(path).await?;
@@ -667,7 +843,7 @@ async fn hash(
     let mut bytes = 0;
     let mut buffer = vec![0; CHUNK];
     loop {
-        wait(pause).await?;
+        control.wait().await?;
         let n = f.read(&mut buffer).await?;
         if n == 0 {
             break;
@@ -685,9 +861,9 @@ async fn transfer(
     id: usize,
     attempt: u8,
 ) -> io::Result<(u64, blake3::Hash, &'static str)> {
-    let pause = a.pause_file.as_deref();
+    let control = Control::from(a);
     let event = |phase| (a.progress_json, id, attempt, phase);
-    wait(pause).await?;
+    control.wait().await?;
     let root = j
         .target
         .parent()
@@ -696,13 +872,21 @@ async fn transfer(
     check_storage_profile(&fs::symlink_metadata(root).await?)?;
     local_path(&j.source).await?;
     check_storage_profile(&fs::symlink_metadata(&j.source).await?)?;
+    #[cfg(windows)]
+    let origin = if a.preserve_origin_marker {
+        origin::snapshot(&j.source).await?
+    } else {
+        check_streams(&j.source).await?;
+        None
+    };
+    #[cfg(not(windows))]
     check_streams(&j.source).await?;
     match fs::symlink_metadata(&j.target).await {
         Ok(_) if a.accept_verified_existing => {
             check_streams(&j.target).await?;
-            let expected = hash(&j.source, pause, event("verify-source")).await?;
-            if expected != hash(&j.target, pause, event("verify-existing")).await?
-                || expected != hash(&j.source, pause, event("verify-source")).await?
+            let expected = hash(&j.source, control, event("verify-source")).await?;
+            if expected != hash(&j.target, control, event("verify-existing")).await?
+                || expected != hash(&j.source, control, event("verify-source")).await?
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -748,7 +932,7 @@ async fn transfer(
     let mut bytes = 0;
     let mut buffer = vec![0; CHUNK];
     loop {
-        wait(pause).await?;
+        control.wait().await?;
         let n = source.read(&mut buffer).await?;
         if n == 0 {
             break;
@@ -767,10 +951,12 @@ async fn transfer(
         tmp,
         j,
         expected,
-        pause,
+        control,
         (a.progress_json, id, attempt),
         #[cfg(windows)]
         (&source, initial_write_time),
+        #[cfg(windows)]
+        origin,
     )
     .await?;
     Ok((expected.0, expected.1, "copied"))
@@ -780,13 +966,14 @@ async fn verify_and_commit(
     tmp: tempfile::TempPath,
     j: &Job,
     expected: (u64, blake3::Hash),
-    pause: Option<&Path>,
+    control: Control<'_>,
     events: (bool, usize, u8),
     #[cfg(windows)] ntfs_time: (&fs::File, std::time::SystemTime),
+    #[cfg(windows)] origin: Option<origin::Snapshot>,
 ) -> io::Result<()> {
     let event = |phase| (events.0, events.1, events.2, phase);
-    if expected != hash(&tmp, pause, event("verify-staged")).await?
-        || expected != hash(&j.source, pause, event("verify-source")).await?
+    if expected != hash(&tmp, control, event("verify-staged")).await?
+        || expected != hash(&j.source, control, event("verify-source")).await?
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -800,9 +987,18 @@ async fn verify_and_commit(
     local_path(root).await?;
     check_storage_profile(&fs::symlink_metadata(root).await?)?;
     check_storage_profile(&fs::symlink_metadata(&j.source).await?)?;
+    #[cfg(windows)]
+    let _origin_lock = if let Some(origin) = origin {
+        Some(origin::stage_and_verify(&j.source, &tmp, origin).await?)
+    } else {
+        check_streams(&j.source).await?;
+        None
+    };
+    #[cfg(not(windows))]
     check_streams(&j.source).await?;
     #[cfg(windows)]
     preserve_ntfs_write_time(ntfs_time.0, &tmp, ntfs_time.1).await?;
+    control.wait().await?;
     let dest = j.target.clone();
     tokio::task::spawn_blocking(move || tmp.persist_noclobber(dest))
         .await
@@ -894,6 +1090,9 @@ fn output(rows: &[Row], format: ReportFormat) -> io::Result<()> {
             serde_json::to_writer_pretty(&mut w, rows)?;
             writeln!(w)
         }
+        ReportFormat::RetryJson | ReportFormat::RetryNextJson => {
+            Err(invalid("retry report requires a transfer"))
+        }
         ReportFormat::Csv | ReportFormat::Html => {
             let is_html = matches!(format, ReportFormat::Html);
             if is_html {
@@ -941,10 +1140,8 @@ fn output(rows: &[Row], format: ReportFormat) -> io::Result<()> {
     }
 }
 
-async fn execute(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
-    progress::emit(args.progress_json, "scan-start", serde_json::json!({}));
-    const MAX_QUEUE_BYTES: u64 = 8 * 1024 * 1024;
-    let reader = fs::File::open(&args.queue).await?;
+async fn read_queue(path: &Path) -> Result<Queue, Box<dyn std::error::Error>> {
+    let reader = fs::File::open(path).await?;
     if !reader.metadata().await?.is_file() {
         return Err(invalid("queue must be a regular file").into());
     }
@@ -953,20 +1150,272 @@ async fn execute(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
         .take(MAX_QUEUE_BYTES + 1)
         .read_to_end(&mut raw)
         .await?;
-    if raw.len() as u64 > MAX_QUEUE_BYTES {
-        return Err(invalid("queue exceeds 8 MiB").into());
+    Ok(parse_queue(&raw)?)
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum EntryKind {
+    File,
+    Directory,
+}
+
+fn output_retry(rows: &[Row], directories: usize) -> io::Result<()> {
+    use std::io::Write;
+
+    #[derive(Serialize)]
+    struct RetryRow<'a> {
+        kind: EntryKind,
+        #[serde(flatten)]
+        row: &'a Row,
     }
-    let plan = plan(serde_json::from_slice(&raw)?).await?;
+    #[derive(Serialize)]
+    struct RetryReport<'a> {
+        schema: u8,
+        rows: Vec<RetryRow<'a>>,
+    }
+
+    let rows = rows
+        .iter()
+        .map(|row| RetryRow {
+            kind: if row.id < directories {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            row,
+        })
+        .collect();
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &RetryReport { schema: 1, rows })?;
+    writeln!(out)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PriorReport {
+    schema: u8,
+    rows: Vec<PriorRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_reverified: Option<Vec<usize>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PriorRow {
+    kind: EntryKind,
+    id: usize,
+    source: PathBuf,
+    target: PathBuf,
+    status: String,
+    bytes: u64,
+    #[serde(deserialize_with = "required_nullable")]
+    blake3: Option<String>,
+    attempts: u8,
+    #[serde(deserialize_with = "required_nullable")]
+    error: Option<String>,
+}
+
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+async fn read_retry(path: &Path, plan: &Plan) -> io::Result<PriorReport> {
+    const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+    let reader = fs::File::open(path).await?;
+    let info = reader.metadata().await?;
+    if !info.is_file() {
+        return Err(invalid("retry report must be a regular file"));
+    }
+    if info.len() > MAX_REPORT_BYTES {
+        return Err(invalid("retry report exceeds 64 MiB"));
+    }
+    let mut raw = Vec::new();
+    reader
+        .take(MAX_REPORT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .await?;
+    if raw.len() as u64 > MAX_REPORT_BYTES {
+        return Err(invalid("retry report exceeds 64 MiB"));
+    }
+    let report: PriorReport = serde_json::from_slice(&raw)
+        .map_err(|_| invalid("retry report must be a complete prior retry-json report"))?;
+    match (report.schema, &report.not_reverified) {
+        (1, None) => {}
+        (2, Some(ids))
+            if ids.windows(2).all(|pair| pair[0] < pair[1])
+                && ids.iter().all(|&id| {
+                    report
+                        .rows
+                        .get(id)
+                        .is_some_and(|row| row.status != "failed")
+                }) => {}
+        _ => {
+            return Err(invalid(
+                "unsupported retry report schema or invalid historical rows",
+            ));
+        }
+    }
+    if report.rows.len() != plan.dirs.len() + plan.files.len() {
+        return Err(invalid(
+            "retry report length does not match the current plan",
+        ));
+    }
+    for (id, (job, row)) in plan
+        .dirs
+        .iter()
+        .chain(&plan.files)
+        .zip(&report.rows)
+        .enumerate()
+    {
+        if row.id != id
+            || row.source.as_os_str() != job.source.as_os_str()
+            || row.target.as_os_str() != job.target.as_os_str()
+        {
+            return Err(invalid("retry report rows do not match the current plan"));
+        }
+        let directory = id < plan.dirs.len();
+        if (row.kind == EntryKind::Directory) != directory {
+            return Err(invalid(
+                "retry report entry kind does not match the current plan",
+            ));
+        }
+        let valid_attempts = if directory {
+            row.attempts == 1
+        } else {
+            (1..=9).contains(&row.attempts)
+        };
+        let blank = row.bytes == 0 && row.blake3.is_none();
+        let successful = row.error.is_none();
+        let valid_hash = row.blake3.as_ref().is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        let valid = match row.status.as_str() {
+            "failed" => blank && row.error.as_ref().is_some_and(|e| !e.is_empty()),
+            "created-directory" | "existing-directory" => directory && blank && successful,
+            "copied" | "verified-existing" => !directory && valid_hash && successful,
+            _ => false,
+        };
+        if !valid_attempts || !valid {
+            return Err(invalid("retry report contains an invalid transfer result"));
+        }
+    }
+    Ok(report)
+}
+
+fn output_next_retry(mut prior: PriorReport, rows: Vec<Row>) -> io::Result<()> {
+    use std::io::Write;
+    let mut attempts = rows.into_iter();
+    let mut not_reverified = Vec::new();
+    for row in &mut prior.rows {
+        if row.status != "failed" {
+            not_reverified.push(row.id);
+            continue;
+        }
+        let attempt = attempts
+            .next()
+            .filter(|attempt| attempt.id == row.id)
+            .ok_or_else(|| invalid("retry result is missing an attempted row"))?;
+        row.status = attempt.status.into();
+        row.bytes = attempt.bytes;
+        row.blake3 = attempt.blake3;
+        row.attempts = attempt.attempts;
+        row.error = attempt.error;
+    }
+    if attempts.next().is_some() {
+        return Err(invalid("retry result has an unexpected attempted row"));
+    }
+    prior.schema = 2;
+    prior.not_reverified = Some(not_reverified);
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &prior)?;
+    writeln!(out)
+}
+
+async fn execute(mut args: Args) -> Result<bool, Box<dyn std::error::Error>> {
+    if !cfg!(windows) && args.preserve_origin_marker {
+        return Err(invalid("origin marker preservation is only supported on Windows").into());
+    }
+    if matches!(args.report, ReportFormat::RetryJson)
+        && (args.preview || args.retry_failed.is_some())
+    {
+        return Err(invalid("retry-json output requires a full transfer").into());
+    }
+    if matches!(args.report, ReportFormat::RetryNextJson) && args.retry_failed.is_none() {
+        return Err(invalid("retry-next-json output requires --retry-failed").into());
+    }
+    progress::emit(args.progress_json, "scan-start", serde_json::json!({}));
+    let queue = if let Some(path) = args.queue.take() {
+        read_queue(&path).await?
+    } else {
+        Queue {
+            files: std::mem::take(&mut args.sources),
+            destinations: std::mem::take(&mut args.destinations),
+            exclude_names: vec![],
+        }
+    };
+    if !queue.exclude_names.is_empty() && !args.exclude_name.is_empty() {
+        return Err(invalid("use queue exclusion names or CLI exclusion flags, not both").into());
+    }
+    let exclusions = exclude::Exclusions::new(if args.exclude_name.is_empty() {
+        &queue.exclude_names
+    } else {
+        &args.exclude_name
+    })?;
+    let plan = plan(queue, &exclusions).await?;
     if args.progress_json {
         progress::emit(
             true,
             "scan-end",
-            serde_json::json!({"files":plan.files.len(),"directories":plan.dirs.len()}),
+            serde_json::json!({"files":plan.files.len(),"directories":plan.dirs.len(),"excluded":plan.excluded}),
         );
+    } else if plan.excluded > 0 {
+        eprintln!("CopyCrate: excluded {} source entries", plan.excluded);
     }
+    if args.preview {
+        return Ok(preview(plan, &args).await?);
+    }
+    let retry = if let Some(path) = args.retry_failed.take() {
+        let prior = read_retry(&path, &plan).await?;
+        let eligible = prior
+            .rows
+            .iter()
+            .filter(|row| row.status == "failed")
+            .count();
+        let skipped = prior.rows.len() - eligible;
+        if args.progress_json {
+            progress::emit(
+                true,
+                "retry-selection",
+                serde_json::json!({"selected":eligible,"skipped_not_reverified":skipped}),
+            );
+        } else {
+            eprintln!(
+                "CopyCrate: retrying {eligible}; skipped {skipped} prior successes without reverifying"
+            );
+        }
+        Some(prior)
+    } else {
+        None
+    };
+    let selected = |id: usize| {
+        retry
+            .as_ref()
+            .is_none_or(|prior| prior.rows[id].status == "failed")
+    };
     let offset = plan.dirs.len();
     let mut rows = Vec::new();
     for (id, job) in plan.dirs.into_iter().enumerate() {
+        if !selected(id) {
+            continue;
+        }
         let result = create_dir(&job, &args).await;
         let (status, error) = match result {
             Ok(status) => (status, None),
@@ -988,7 +1437,8 @@ async fn execute(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
         .files
         .into_iter()
         .enumerate()
-        .map(|(id, job)| (id + offset, job));
+        .map(|(id, job)| (id + offset, job))
+        .filter(|(id, _)| selected(*id));
     let workers = args.workers as usize;
     let args = Arc::new(args);
     let mut set = JoinSet::new();
@@ -1007,7 +1457,13 @@ async fn execute(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
     }
     rows.sort_by_key(|r| r.id);
     let clean = rows.iter().all(|r| r.error.is_none());
-    output(&rows, args.report)?;
+    if matches!(args.report, ReportFormat::RetryJson) {
+        output_retry(&rows, offset)?;
+    } else if matches!(args.report, ReportFormat::RetryNextJson) {
+        output_next_retry(retry.ok_or_else(|| invalid("missing prior report"))?, rows)?;
+    } else {
+        output(&rows, args.report)?;
+    }
     Ok(clean)
 }
 #[tokio::main]
@@ -1026,4 +1482,43 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(2)
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn stop_discards_staged_copy_without_committing_it() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    std::fs::write(&source, b"correct").unwrap();
+    let target = root.path().join("target");
+    let file = fs::File::open(&source).await.unwrap();
+    let modified = file.metadata().await.unwrap().modified().unwrap();
+    let mut staged = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+    staged.write_all(b"correct").unwrap();
+    staged.as_file().sync_all().unwrap();
+    let staging_name = staged.path().to_owned();
+    let marker = root.path().join("stop");
+    std::fs::write(&marker, []).unwrap();
+    let err = verify_and_commit(
+        staged.into_temp_path(),
+        &Job {
+            source: source.clone(),
+            target: target.clone(),
+        },
+        (7, blake3::hash(b"correct")),
+        Control {
+            pause: None,
+            stop: Some(&marker),
+        },
+        (false, 0, 1),
+        (&file, modified),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), TRANSFER_STOPPED);
+    assert!(!target.exists());
+    assert!(!staging_name.exists());
+    assert_eq!(std::fs::read(source).unwrap(), b"correct");
 }

@@ -1,17 +1,12 @@
-# Windows desktop pilot
+# Fluxit desktop
 
-On Windows 11 x64, build both programs from the same checkout:
+Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycrate-desktop.exe. The desktop starts that exact adjacent CLI without a command shell. There is no installer, Explorer registration, or online service.
 
-```powershell
-cargo build --release --locked --features desktop --bins
-.\target\release\copycrate-desktop.exe
-```
+- **Preview transfer** reads the plan without creating transfer files or folders. Expand **Show conflicts and blocked items** for up to 50 examples. Save the CLI preview report for a full list. Changing queue fields clears an old preview.
+- **Copy and verify** scans the current queue again. A destination name conflict is reported rather than overwritten.
+- **Pause** takes effect between I/O chunks. **Stop** ends the queue cooperatively. An OS operation already underway can finish. Wait for the result before closing the app.
+- **Retry this item** attempts only one file and destination. **Retry unresolved** attempts failed or stopped rows from the latest report without rewriting or rechecking earlier successes.
+- **Save new queue** and **Save new retry report** write only to a new file. To continue after reopening, use **Open queue**, then **Retry from saved report**. Opening a queue never starts copying automatically. A queue with changed paths or traversal will not match an earlier report.
+- The desktop retains up to 2,000 transfer rows and shows its display limit separately. Use the CLI for full reports. Keep queue and retry files private; they contain local paths.
 
-To open a queue file for review, pass --open-queue followed by its path. It does not start copying automatically. Keep the desktop EXE next to the CLI EXE. It starts that local CLI without a command shell and reads the same verified progress stream. There is no WebView, installer, Explorer registration, service, or network requirement.
-
-1. Add files or source folders and one or more destination folders. Remove waiting entries before starting.
-2. Select **Copy and verify**. **Pause** takes effect between I/O chunks. **Resume** removes the pause request. Wait for an active queue to finish before closing.
-3. Review the phase of each transfer. **Copied and verified** appears only after the worker reports that it committed the destination. No speed or ETA is estimated.
-4. Filter to items that need attention. Resolve the issue, then select **Retry this item** to attempt only that file and destination. It does not overwrite a conflicting file or recreate missing parent folders. Successful rows stay visible.
-
-This pilot keeps the input list and displayed result history in memory. The pilot retains up to 2,000 transfer rows and displays the first 200 that match the filter. It labels omitted rows. To edit a persistent queue or keep a full report, use the CLI. UI controls and phase text are a starting point; physical mixed DPI, assistive technology, and real Explorer use are not qualified.
+Build both EXEs from the same source with cargo build --release --locked --features desktop --bins. Opening an existing queue from the command line for review uses copycrate-desktop.exe --open-queue followed by the queue path. Source-only and design notes outside this page may describe older pilots or future features, not this release.

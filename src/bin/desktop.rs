@@ -1,7 +1,11 @@
 #[cfg(windows)]
 mod win {
+    use copycrate::TRANSFER_STOPPED;
+    use copycrate::exclude::Exclusions;
+    use copycrate::queue::{Queue, document};
     use eframe::egui;
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
+    use std::sync::Arc;
     use std::{
         collections::BTreeMap,
         fs,
@@ -14,11 +18,6 @@ mod win {
         time::Duration,
     };
 
-    #[derive(Clone, Serialize, Deserialize)]
-    struct Queue {
-        files: Vec<PathBuf>,
-        destinations: Vec<PathBuf>,
-    }
     #[derive(Clone, Debug, Deserialize)]
     struct Event {
         event: String,
@@ -31,18 +30,32 @@ mod win {
         error: Option<String>,
         bytes: Option<u64>,
         expected_bytes: Option<u64>,
-        files: Option<usize>,
+        files: Option<u32>,
+        directories: Option<u32>,
+        excluded: Option<usize>,
+        selected: Option<usize>,
+        skipped_not_reverified: Option<usize>,
     }
     enum Notice {
-        Event(Event),
+        Event(Box<Event>),
+        Report(Result<Vec<u8>, String>),
         Exit(Result<i32, String>),
     }
     struct Running {
         rx: Receiver<Notice>,
         pause: PathBuf,
+        stop: PathBuf,
         paused: bool,
+        stop_requested: bool,
+        preview: bool,
     }
-    fn start(queue: Queue) -> std::io::Result<Running> {
+    enum ReportMode {
+        None,
+        Initial,
+        Continue(Arc<Vec<u8>>),
+    }
+
+    fn start(queue: Queue, preview: bool, mode: ReportMode) -> std::io::Result<Running> {
         let exe = std::env::current_exe()?.with_file_name("copycrate.exe");
         if !exe.is_file() {
             return Err(std::io::Error::new(
@@ -53,12 +66,42 @@ mod win {
         let run = tempfile::tempdir()?;
         let manifest = run.path().join("queue.json");
         let pause = run.path().join("pause");
+        let stop = run.path().join("stop");
         fs::write(&manifest, serde_json::to_vec(&queue)?)?;
-        let mut child = Command::new(exe)
-            .arg(manifest)
-            .args(["--progress-json", "--pause-file"])
-            .arg(&pause)
-            .stdout(Stdio::null())
+        let mut command = Command::new(exe);
+        command.arg(manifest).arg("--progress-json");
+        if preview {
+            command.arg("--preview");
+        } else {
+            command
+                .arg("--pause-file")
+                .arg(&pause)
+                .arg("--stop-file")
+                .arg(&stop);
+        }
+        let report = run.path().join("result.json");
+        let stdout = match mode {
+            ReportMode::None => Stdio::null(),
+            mode => {
+                match mode {
+                    ReportMode::Initial => {
+                        command.args(["--report", "retry-json"]);
+                    }
+                    ReportMode::Continue(prior) => {
+                        let path = run.path().join("prior.json");
+                        fs::write(&path, prior.as_slice())?;
+                        command
+                            .arg("--retry-failed")
+                            .arg(path)
+                            .args(["--report", "retry-next-json"]);
+                    }
+                    ReportMode::None => unreachable!(),
+                }
+                Stdio::from(fs::File::create(&report)?)
+            }
+        };
+        let mut child = command
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .creation_flags(0x08000000)
             .spawn()?;
@@ -71,19 +114,39 @@ mod win {
                 .wait()
                 .map(|s| s.code().unwrap_or(-1))
                 .map_err(|err| err.to_string());
+            if matches!(status, Ok(0 | 1)) && report.is_file() {
+                let result = (|| {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    fs::File::open(&report)?
+                        .take(64 * 1024 * 1024 + 1)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
+                        return Err(std::io::Error::other(
+                            "retry report is empty or exceeds 64 MiB",
+                        ));
+                    }
+                    Ok(bytes)
+                })()
+                .map_err(|err| err.to_string());
+                let _ = tx.send(Notice::Report(result));
+            }
             let _ = tx.send(Notice::Exit(status));
             drop(run);
         });
         Ok(Running {
             rx,
             pause,
+            stop,
             paused: false,
+            stop_requested: false,
+            preview,
         })
     }
     fn read_events(reader: impl BufRead, tx: &SyncSender<Notice>) {
         for line in reader.lines().map_while(Result::ok) {
             if let Ok(event) = serde_json::from_str(&line) {
-                let _ = tx.send(Notice::Event(event));
+                let _ = tx.send(Notice::Event(Box::new(event)));
             }
         }
     }
@@ -94,10 +157,106 @@ mod win {
         state: String,
         detail: Option<String>,
     }
+    const MAX_PREVIEW_DETAILS: usize = 50;
+
+    struct PreviewIssue {
+        target: String,
+        reason: String,
+    }
+
+    fn bounded_preview_text(text: &str, cap: usize) -> String {
+        let mut chars = text.chars();
+        let mut shortened: String = chars.by_ref().take(cap).collect();
+        if chars.next().is_some() {
+            shortened.push_str("...");
+        }
+        shortened
+    }
+    #[derive(Default)]
+    struct PreviewSummary {
+        expected: Option<usize>,
+        seen: usize,
+        copies: usize,
+        folders: usize,
+        existing_folders: usize,
+        excluded: usize,
+        conflicts: usize,
+        blocked: usize,
+        details: Vec<PreviewIssue>,
+        invalid: bool,
+    }
+    impl PreviewSummary {
+        fn apply(&mut self, e: &Event) {
+            match e.event.as_str() {
+                "scan-start" => {}
+                "scan-end" if self.expected.is_none() => {
+                    self.excluded = e.excluded.unwrap_or(0);
+                    self.expected = e
+                        .files
+                        .zip(e.directories)
+                        .and_then(|(f, d)| f.checked_add(d))
+                        .filter(|n| *n <= 100_000)
+                        .map(|n| n as usize);
+                    self.invalid |= self.expected.is_none();
+                }
+                "preview-row"
+                    if e.id == self.seen && self.expected.is_some_and(|n| self.seen < n) =>
+                {
+                    self.seen += 1;
+                    match e.status.as_deref() {
+                        Some("preview-would-copy" | "preview-would-copy-after-parent") => {
+                            self.copies += 1;
+                        }
+                        Some(
+                            "preview-would-create-directory" | "preview-would-create-after-parent",
+                        ) => self.folders += 1,
+                        Some("preview-existing-directory") => self.existing_folders += 1,
+                        Some("preview-conflict") => {
+                            self.conflicts += 1;
+                            self.remember_issue(e);
+                        }
+                        Some("preview-blocked") => {
+                            self.blocked += 1;
+                            self.remember_issue(e);
+                        }
+                        _ => self.invalid = true,
+                    }
+                }
+                _ => self.invalid = true,
+            }
+        }
+        fn remember_issue(&mut self, e: &Event) {
+            if self.details.len() == MAX_PREVIEW_DETAILS {
+                return;
+            }
+            let path = e.target.as_deref().map_or_else(
+                || std::borrow::Cow::Borrowed("Target path not available"),
+                Path::to_string_lossy,
+            );
+            let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+            self.details.push(PreviewIssue {
+                target: bounded_preview_text(path, 500),
+                reason: bounded_preview_text(
+                    e.error
+                        .as_deref()
+                        .unwrap_or("Check the source and destination."),
+                    300,
+                ),
+            });
+        }
+        fn complete(&self, code: i32) -> bool {
+            !self.invalid
+                && self.expected == Some(self.seen)
+                && code == i32::from(self.conflicts > 0 || self.blocked > 0)
+        }
+    }
     #[derive(Default)]
     struct Model {
         files: Vec<PathBuf>,
         dests: Vec<PathBuf>,
+        exclude_names: Vec<String>,
+        exclusion_input: String,
+        excluded: usize,
         run: Option<Running>,
         rows: BTreeMap<usize, Row>,
         status: String,
@@ -107,11 +266,186 @@ mod win {
         failed_only: bool,
         retrying: Option<usize>,
         omitted_rows: usize,
+        preview: Option<PreviewSummary>,
+        preview_details_open: bool,
+        queue_message: Option<String>,
+        queue_folder: Option<PathBuf>,
+        recovery_report: Option<Arc<Vec<u8>>>,
+        attempted_summary: Option<(usize, usize)>,
+        stopped: bool,
     }
     impl Model {
+        fn accept_queue(&mut self, queue: Queue, path: &Path) {
+            *self = Self {
+                files: queue.files,
+                dests: queue.destinations,
+                exclude_names: queue.exclude_names,
+                queue_message: Some(
+                    "Queue opened. Preview or Copy checks these paths again.".into(),
+                ),
+                queue_folder: path.parent().map(Path::to_owned),
+                ..Self::default()
+            };
+        }
+
+        fn open_queue(&mut self, path: &Path) {
+            match document::read(path) {
+                Ok(queue) => self.accept_queue(queue, path),
+                Err(err) => self.queue_message = Some(format!("Cannot open queue: {err}")),
+            }
+        }
+
+        fn queue(&self) -> Queue {
+            Queue {
+                files: self.files.clone(),
+                destinations: self.dests.clone(),
+                exclude_names: self.exclude_names.clone(),
+            }
+        }
+        fn add_exclusion(&mut self) {
+            let pattern = self.exclusion_input.trim().to_owned();
+            if self.exclude_names.contains(&pattern) {
+                self.queue_message = Some("This exclusion is already in the queue.".into());
+                return;
+            }
+            let mut next = self.exclude_names.clone();
+            next.push(pattern);
+            match Exclusions::new(&next) {
+                Ok(_) => {
+                    self.exclude_names = next;
+                    self.exclusion_input.clear();
+                    self.queue_edited();
+                    self.queue_message = None;
+                }
+                Err(err) => self.queue_message = Some(format!("Cannot add exclusion: {err}")),
+            }
+        }
+        fn save_queue(&mut self, path: &Path) {
+            let queue = self.queue();
+            self.queue_message = Some(match document::write_new(path, &queue) {
+                Ok(()) => {
+                    self.queue_folder = path.parent().map(Path::to_owned);
+                    "New queue saved.".into()
+                }
+                Err(err) => format!("Cannot save queue: {err}"),
+            });
+        }
+        fn save_report(&mut self, path: &Path) {
+            if let Some(report) = &self.recovery_report {
+                self.queue_message = Some(match document::write_new_retry_report(path, report) {
+                    Ok(()) => "Retry report saved. Keep the matching queue.".into(),
+                    Err(err) => format!("Cannot save retry report: {err}"),
+                });
+            }
+        }
+        fn queue_edited(&mut self) {
+            self.invalidate_preview();
+            self.recovery_report = None;
+        }
+        fn load_retry_report(&mut self, path: &Path) {
+            match document::read_retry_report(path) {
+                Ok(report) => self.retry_report(Arc::new(report)),
+                Err(err) => self.queue_message = Some(format!("Cannot open retry report: {err}")),
+            }
+        }
+        fn retry_report(&mut self, report: Arc<Vec<u8>>) {
+            let queue = self.queue();
+            self.launch_with_report(queue, false, ReportMode::Continue(report));
+        }
+        fn queue_dialog(&self, title: &str) -> rfd::FileDialog {
+            let dialog = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("Queue JSON", &["json"]);
+            if let Some(folder) = &self.queue_folder {
+                dialog.set_directory(folder)
+            } else {
+                dialog
+            }
+        }
+        fn invalidate_preview(&mut self) {
+            self.preview = None;
+            self.preview_details_open = false;
+            if self.status.starts_with("Preview") {
+                self.status.clear();
+                self.error = None;
+            }
+        }
+        fn launch_preview(&mut self) {
+            if self.run.is_some() {
+                return;
+            }
+            self.invalidate_preview();
+            match start(self.queue(), true, ReportMode::None) {
+                Ok(run) => {
+                    self.run = Some(run);
+                    self.preview = Some(PreviewSummary::default());
+                    self.status = "Preview scanning".into();
+                    self.error = None;
+                    self.total = None;
+                }
+                Err(e) => {
+                    self.status = "Preview stopped".into();
+                    self.error = Some(e.to_string());
+                }
+            }
+        }
+        fn preview_notice(&mut self, n: Notice) {
+            match n {
+                Notice::Event(e) if e.event == "fatal" => {
+                    self.error = e.error.map(|text| text.chars().take(400).collect());
+                }
+                Notice::Event(e) => {
+                    if let Some(preview) = &mut self.preview {
+                        preview.apply(&e);
+                    }
+                }
+                Notice::Report(_) => {}
+                Notice::Exit(code) => {
+                    self.run = None;
+                    if let Ok(code) = code
+                        && self.error.is_none()
+                        && self.preview.as_ref().is_some_and(|p| p.complete(code))
+                    {
+                        self.status = "Preview ready".into();
+                    } else {
+                        self.preview = None;
+                        self.preview_details_open = false;
+                        self.status = "Preview stopped".into();
+                        if self.error.is_none() {
+                            self.error = Some(
+                                "The preview did not return a complete result. Check this queue and the matching CLI.".into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         fn launch(&mut self, queue: Queue, retry: bool) {
-            match start(queue) {
+            self.launch_with_report(
+                queue,
+                retry,
+                if retry {
+                    ReportMode::None
+                } else {
+                    ReportMode::Initial
+                },
+            );
+        }
+        fn launch_with_report(&mut self, queue: Queue, retry: bool, mode: ReportMode) {
+            if self.run.is_some() {
+                return;
+            }
+            self.invalidate_preview();
+            let keep_report = matches!(&mode, ReportMode::Continue(_));
+            match start(queue, false, mode) {
                 Ok(r) => {
+                    if !keep_report {
+                        self.recovery_report = None;
+                    }
+                    self.attempted_summary = None;
+                    self.excluded = 0;
+                    self.stopped = false;
+                    self.queue_message = None;
                     if !retry {
                         self.rows.clear();
                         self.omitted_rows = 0;
@@ -131,11 +465,17 @@ mod win {
             match e.event.as_str() {
                 "scan-start" => self.status = "Scanning".into(),
                 "scan-end" => {
-                    self.total = e.files;
+                    self.total = e.files.map(|n| n as usize);
+                    self.excluded = e.excluded.unwrap_or(0);
                     self.status = "Transferring".into();
                 }
                 "fatal" => self.error = e.error,
+                "retry-selection" => {
+                    self.attempted_summary = e.selected.zip(e.skipped_not_reverified)
+                }
                 "job-start" | "phase-start" | "phase-progress" | "job-end" | "retry" => {
+                    self.stopped |=
+                        e.event == "job-end" && e.error.as_deref() == Some(TRANSFER_STOPPED);
                     const RETAINED_ROWS: usize = 2_000;
                     let key = self.base + e.id;
                     if self.rows.len() >= RETAINED_ROWS && !self.rows.contains_key(&key) {
@@ -188,8 +528,16 @@ mod win {
             }
         }
         fn notice(&mut self, n: Notice) {
+            if self.run.as_ref().is_some_and(|r| r.preview) {
+                self.preview_notice(n);
+                return;
+            }
             match n {
-                Notice::Event(e) => self.apply(e),
+                Notice::Event(e) => self.apply(*e),
+                Notice::Report(Ok(report)) => self.recovery_report = Some(Arc::new(report)),
+                Notice::Report(Err(err)) => {
+                    self.queue_message = Some(format!("Cannot keep retry report: {err}"))
+                }
                 Notice::Exit(code) => {
                     self.run = None;
                     if let Some(id) = self.retrying.take()
@@ -200,6 +548,7 @@ mod win {
                     }
                     self.status = match code {
                         Ok(0) => "Finished",
+                        Ok(1) if self.stopped => "Stopped. Unfinished items can be retried.",
                         Ok(1) => "Finished with items to review",
                         _ => "Stopped before completion",
                     }
@@ -211,6 +560,10 @@ mod win {
             }
         }
         fn retry_one(&mut self, id: usize) {
+            if self.run.is_some() {
+                return;
+            }
+            self.invalidate_preview();
             let Some(row) = self.rows.get(&id) else {
                 return;
             };
@@ -238,6 +591,7 @@ mod win {
                 Queue {
                     files: vec![source],
                     destinations: vec![dir.to_owned()],
+                    exclude_names: vec![],
                 },
                 true,
             );
@@ -252,14 +606,21 @@ mod win {
         use std::path::{Component, Prefix};
         matches!(p.components().next(),Some(Component::Prefix(prefix)) if matches!(prefix.kind(),Prefix::Disk(_))).then_some(p)
     }
-    fn unique(target: &mut Vec<PathBuf>, incoming: impl IntoIterator<Item = PathBuf>) {
+    fn unique(target: &mut Vec<PathBuf>, incoming: impl IntoIterator<Item = PathBuf>) -> bool {
+        let before = target.len();
         for p in incoming {
             if !target.contains(&p) {
                 target.push(p);
             }
         }
+        target.len() != before
     }
-    fn list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, id: &str) {
+    fn list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, id: &str) -> bool {
+        let kind = if id == "sources" {
+            "source"
+        } else {
+            "destination"
+        };
         egui::ScrollArea::vertical()
             .id_salt(id)
             .max_height(112.0)
@@ -267,11 +628,17 @@ mod win {
                 let mut remove = None;
                 for (i, path) in paths.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if ui
+                        let button = ui
                             .small_button("Remove")
-                            .on_hover_text(path.display().to_string())
-                            .clicked()
-                        {
+                            .on_hover_text(path.display().to_string());
+                        button.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                button.enabled(),
+                                format!("Remove {kind} {}", path.display()),
+                            )
+                        });
+                        if button.clicked() {
                             remove = Some(i);
                         }
                         ui.label(path.display().to_string());
@@ -280,7 +647,9 @@ mod win {
                 if let Some(i) = remove {
                     paths.remove(i);
                 }
-            });
+                remove.is_some()
+            })
+            .inner
     }
     impl eframe::App for Model {
         fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -302,11 +671,11 @@ mod win {
                 ctx.request_repaint_after(Duration::from_millis(40));
                 if ctx.input(|i| i.viewport().close_requested()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.error = Some("Wait for the active queue to finish before closing.".into());
+                    self.error = Some("Stop or wait for the active queue before closing.".into());
                 }
             }
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading("CopyCrate File Transfer");
+                ui.heading("Fluxit");
                 ui.label("Verified local copies. Existing files are never overwritten.");
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -315,13 +684,20 @@ mod win {
                     } else {
                         &self.status
                     });
-                    if let Some(n) = self.total {
+                    if self.excluded > 0 {
+                        ui.label(format!("Excluded source entries: {}", self.excluded));
+                    }
+                    if let Some((attempted, skipped)) = self.attempted_summary {
+                        ui.label(format!("Retry selected: {attempted}. Not reverified: {skipped}."));
+                    } else if let Some(n) = self.total {
                         ui.label(format!("{n} file transfers in this run"));
                     }
                 });
-                if let Some(run) = &mut self.run {
+                if let Some(run) = &mut self.run
+                    && !run.preview
+                {
                     if ui
-                        .button(if run.paused { "Resume" } else { "Pause" })
+                        .add_enabled(!run.stop_requested, egui::Button::new(if run.paused { "Resume" } else { "Pause" }))
                         .clicked()
                     {
                         let result = if run.paused {
@@ -334,7 +710,15 @@ mod win {
                             Err(e) => self.error = Some(e.to_string()),
                         }
                     }
-                    if run.paused {
+                    if ui.add_enabled(!run.stop_requested, egui::Button::new("Stop")).clicked() {
+                        match fs::write(&run.stop, []) {
+                            Ok(()) => run.stop_requested = true,
+                            Err(err) => self.error = Some(format!("Cannot request stop: {err}")),
+                        }
+                    }
+                    if run.stop_requested {
+                        ui.label("Stop requested. The active I/O operation may still finish.");
+                    } else if run.paused {
                         ui.label("Pause requested. The active I/O operation may still finish.");
                     }
                 }
@@ -344,50 +728,163 @@ mod win {
                 ui.separator();
                 ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
+                        if ui.button("Open queue…").clicked()
+                            && let Some(path) = self.queue_dialog("Open queue").pick_file()
+                        {
+                            self.open_queue(&path);
+                        }
+                        if ui.button("Save new queue…").clicked()
+                            && let Some(path) = self.queue_dialog("Save new queue").set_file_name("queue.json").save_file()
+                        {
+                            self.save_queue(&path);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let ready = !self.files.is_empty() && !self.dests.is_empty();
+                        let have_report = self.recovery_report.is_some();
+                        if ui.add_enabled(have_report, egui::Button::new("Save new retry report")).clicked()
+                            && let Some(path) = self.queue_dialog("Save new retry report").set_file_name("retry.json").save_file()
+                        {
+                            self.save_report(&path);
+                        }
+                        if ui.add_enabled(ready && have_report, egui::Button::new("Retry unresolved")).clicked()
+                            && let Some(report) = self.recovery_report.clone()
+                        {
+                            self.retry_report(report);
+                        }
+                        if ui.add_enabled(ready, egui::Button::new("Retry from saved report")).clicked()
+                            && let Some(path) = self.queue_dialog("Select a trusted retry report for this queue").pick_file()
+                        {
+                            self.load_retry_report(&path);
+                        }
+                    });
+                    if let Some(message) = &self.queue_message {
+                        ui.label(message);
+                    }
+                    ui.horizontal(|ui| {
                         if ui.button("Add files…").clicked()
                             && let Some(paths) = rfd::FileDialog::new().pick_files()
+                            && unique(&mut self.files, paths)
                         {
-                            unique(&mut self.files, paths);
+                            self.queue_edited();
                         }
                         if ui.button("Add source folder…").clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_folder()
+                            && unique(&mut self.files, [path])
                         {
-                            unique(&mut self.files, [path]);
+                            self.queue_edited();
                         }
                         if ui.button("Add destination…").clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_folder()
+                            && unique(&mut self.dests, [path])
                         {
-                            unique(&mut self.dests, [path]);
-                        }
-                        let ready = !self.files.is_empty() && !self.dests.is_empty();
-                        if ui
-                            .add_enabled(ready, egui::Button::new("Copy and verify"))
-                            .clicked()
-                        {
-                            self.launch(
-                                Queue {
-                                    files: self.files.clone(),
-                                    destinations: self.dests.clone(),
-                                },
-                                false,
-                            );
+                            self.queue_edited();
                         }
                     });
+                    let mut removed = false;
                     ui.columns(2, |cols| {
                         cols[0].strong("Sources");
-                        list(&mut cols[0], &mut self.files, "sources");
+                        removed |= list(&mut cols[0], &mut self.files, "sources");
                         cols[1].strong("Destinations");
-                        list(&mut cols[1], &mut self.dests, "destinations");
+                        removed |= list(&mut cols[1], &mut self.dests, "destinations");
+                    });
+                    if removed {
+                        self.queue_edited();
+                    }
+                    let heading = format!("Exclusions ({})", self.exclude_names.len());
+                    ui.collapsing(heading, |ui| {
+                        ui.label("Skip matching names inside folders. Explicit source selections stay included.");
+                        ui.horizontal(|ui| {
+                            let entry = egui::TextEdit::singleline(&mut self.exclusion_input)
+                                .hint_text(".git or *.tmp").char_limit(128);
+                            ui.add(entry);
+                            if ui.add_enabled(!self.exclusion_input.trim().is_empty(), egui::Button::new("Add exclusion")).clicked() {
+                                self.add_exclusion();
+                            }
+                        });
+                        let mut remove = None;
+                        egui::ScrollArea::vertical().id_salt("exclusions").max_height(72.0).show(ui, |ui| {
+                            for (i, pattern) in self.exclude_names.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(pattern);
+                                    if ui.small_button(format!("Remove {pattern}")).clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(i) = remove {
+                            self.exclude_names.remove(i);
+                            self.queue_edited();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let ready = !self.files.is_empty() && !self.dests.is_empty();
+                        if ui.add_enabled(ready, egui::Button::new("Preview transfer")).clicked() {
+                            self.launch_preview();
+                        }
+                        if ui.add_enabled(ready, egui::Button::new("Copy and verify")).clicked() {
+                            self.launch(self.queue(), false);
+                        }
                     });
                 });
                 ui.separator();
+                if self.status == "Preview ready"
+                    && let Some(p) = &self.preview
+                {
+                    ui.group(|ui| {
+                        ui.strong("Preview only. No transfer files changed.");
+                        ui.label(format!(
+                            "Planned copies: {} | Planned folders: {} | Existing folders: {}",
+                            p.copies, p.folders, p.existing_folders,
+                        ));
+                        ui.label(format!("Conflicts: {} | Blocked: {}", p.conflicts, p.blocked));
+                        if p.excluded > 0 {
+                            ui.label(format!("Excluded source entries: {}", p.excluded));
+                        }
+                        ui.label("Paths can change after preview. Copy checks the queue again.");
+                        let issue_count = p.conflicts + p.blocked;
+                        if issue_count > 0 {
+                            let toggle = if self.preview_details_open {
+                                "Hide conflicts and blocked items"
+                            } else {
+                                "Show conflicts and blocked items"
+                            };
+                            if ui.button(toggle).clicked() {
+                                self.preview_details_open = !self.preview_details_open;
+                            }
+                            if self.preview_details_open {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("preview-issues")
+                                    .max_height(96.0)
+                                    .show(ui, |ui| {
+                                        for issue in &p.details {
+                                            ui.label(&issue.target);
+                                            ui.label(&issue.reason);
+                                            ui.separator();
+                                        }
+                                    });
+                                let omitted = issue_count.saturating_sub(p.details.len());
+                                if omitted > 0 {
+                                    ui.label(format!(
+                                        "{omitted} more items not shown. Use the CLI preview report for all items."
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                }
                 let attention = self
                     .rows
                     .values()
                     .filter(|r| r.state == "Needs attention")
                     .count();
                 ui.horizontal(|ui| {
-                    ui.strong(format!("Attention needed: {attention}"));
+                    if self.preview.is_some() {
+                        ui.strong(format!("Previous transfer results needing attention: {attention}"));
+                    } else {
+                        ui.strong(format!("Attention needed: {attention}"));
+                    }
                     ui.checkbox(&mut self.failed_only, "Show only items that need attention");
                 });
                 if self.omitted_rows>0 {ui.label(format!("{} more completed rows not shown. To keep every result, run the CLI with a report.",self.omitted_rows));}
@@ -429,18 +926,35 @@ mod win {
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if args.first().is_some_and(|a| a == "--controller-test") {
-            let queue: Queue =
-                serde_json::from_slice(&fs::read(args.get(1).ok_or("missing test queue")?)?)?;
+            let queue_path = Path::new(args.get(1).ok_or("missing test queue")?);
+            let queue = document::read(queue_path)?;
             let mut model = Model::default();
-            model.launch(queue, false);
+            if let Some(prior) = args.get(3) {
+                model.accept_queue(queue, queue_path);
+                model.load_retry_report(Path::new(prior));
+                if model.run.is_none() {
+                    return Err(model.queue_message.unwrap_or_default().into());
+                }
+            } else {
+                model.launch(queue, false);
+            }
             while let Some(run) = &model.run {
                 {
                     let n = run.rx.recv_timeout(Duration::from_secs(20))?;
                     model.notice(n)
                 }
             }
-            if let Some(err) = model.error {
-                return Err(err.into());
+            if let Some(err) = &model.error {
+                return Err(err.clone().into());
+            }
+            if let Some(path) = args.get(2) {
+                document::write_new_retry_report(
+                    Path::new(path),
+                    model
+                        .recovery_report
+                        .as_deref()
+                        .ok_or("missing retry report")?,
+                )?;
             }
             println!(
                 "{}",
@@ -450,18 +964,8 @@ mod win {
         }
         let mut model = Model::default();
         if args.first().is_some_and(|a| a == "--open-queue") {
-            use std::io::Read;
-            let path = args.get(1).ok_or("missing queue path")?;
-            let input = fs::File::open(path)?;
-            const CAP: u64 = 8 * 1024 * 1024;
-            let mut raw = Vec::new();
-            input.take(CAP + 1).read_to_end(&mut raw)?;
-            if raw.len() as u64 > CAP {
-                return Err("queue exceeds 8 MiB".into());
-            }
-            let queue: Queue = serde_json::from_slice(&raw)?;
-            model.files = queue.files;
-            model.dests = queue.destinations;
+            let path = Path::new(args.get(1).ok_or("missing queue path")?);
+            model.accept_queue(document::read(path)?, path);
         }
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
@@ -469,12 +973,162 @@ mod win {
                 .with_min_inner_size([650.0, 480.0]),
             ..Default::default()
         };
-        eframe::run_native(
-            "CopyCrate File Transfer",
-            options,
-            Box::new(move |_| Ok(Box::new(model))),
-        )?;
+        eframe::run_native("Fluxit", options, Box::new(move |_| Ok(Box::new(model))))?;
         Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn event(value: serde_json::Value) -> Event {
+            serde_json::from_value(value).unwrap()
+        }
+
+        #[test]
+        fn preview_counts_paths_and_rejects_bad_completion() {
+            use serde_json::json;
+
+            let mut preview = PreviewSummary::default();
+            preview.apply(&event(
+                json!({"event":"scan-end","files":3,"directories":2}),
+            ));
+            for (id, status) in [
+                "preview-would-copy-after-parent",
+                "preview-existing-directory",
+                "preview-would-create-directory",
+                "preview-conflict",
+                "preview-blocked",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert!(!preview.complete(1));
+                preview.apply(&event(
+                    json!({"event":"preview-row","id":id,"status":status}),
+                ));
+            }
+            assert_eq!(
+                (
+                    preview.copies,
+                    preview.folders,
+                    preview.existing_folders,
+                    preview.conflicts,
+                    preview.blocked
+                ),
+                (1, 1, 1, 1, 1)
+            );
+            assert!(preview.complete(1));
+            assert!(!preview.complete(0));
+            preview.apply(&event(
+                json!({"event":"preview-row","id":4,"status":"preview-would-copy"}),
+            ));
+            assert!(!preview.complete(1));
+        }
+
+        #[test]
+        fn preview_limits_conflict_details_without_losing_counts() {
+            use serde_json::json;
+
+            let count = MAX_PREVIEW_DETAILS + 3;
+            let mut preview = PreviewSummary::default();
+            preview.apply(&event(
+                json!({"event":"scan-end","files":count,"directories":0}),
+            ));
+            for id in 0..count {
+                preview.apply(&event(json!({
+                    "event":"preview-row","id":id,"status":"preview-conflict",
+                    "target":format!(r"C:\Fixture\file-{id}.txt"),
+                    "error":"Destination file already exists"
+                })));
+            }
+            assert!(preview.complete(1));
+            assert_eq!(preview.conflicts, count);
+            assert_eq!(preview.details.len(), MAX_PREVIEW_DETAILS);
+            assert_eq!(preview.details[0].target, r"C:\Fixture\file-0.txt");
+            assert_eq!(preview.details[0].reason, "Destination file already exists");
+            assert_eq!(bounded_preview_text("1234", 3), "123...");
+        }
+
+        #[test]
+        fn changing_exclusions_only_invalidates_on_a_valid_edit() {
+            let mut model = Model {
+                exclusion_input: "foo/bar".into(),
+                recovery_report: Some(Arc::new(vec![1])),
+                preview: Some(PreviewSummary::default()),
+                ..Default::default()
+            };
+            model.add_exclusion();
+            assert!(model.recovery_report.is_some() && model.preview.is_some());
+            assert!(model.queue().exclude_names.is_empty());
+            model.exclusion_input = "*.tmp".into();
+            model.add_exclusion();
+            assert!(model.recovery_report.is_none() && model.preview.is_none());
+            assert_eq!(model.queue().exclude_names, ["*.tmp"]);
+        }
+
+        #[test]
+        fn opening_a_queue_only_changes_state_after_validation() {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("queue.json");
+            let mut model = Model {
+                files: vec![root.path().join("old")],
+                preview: Some(PreviewSummary::default()),
+                preview_details_open: true,
+                failed_only: true,
+                retrying: Some(2),
+                total: Some(2),
+                status: "Preview ready".into(),
+                ..Model::default()
+            };
+            model.rows.insert(2, Row::default());
+            fs::write(&path, b"{").unwrap();
+            model.open_queue(&path);
+            assert_eq!(model.files, [root.path().join("old")]);
+            assert!(model.preview.is_some());
+            assert!(model.rows.contains_key(&2));
+            assert_eq!(model.status, "Preview ready");
+            assert!(
+                model
+                    .queue_message
+                    .as_ref()
+                    .unwrap()
+                    .starts_with("Cannot open queue")
+            );
+
+            let replacement = Queue {
+                files: vec![],
+                destinations: vec![root.path().join("new")],
+                exclude_names: vec![],
+            };
+            fs::write(&path, serde_json::to_vec(&replacement).unwrap()).unwrap();
+            model.open_queue(&path);
+            assert!(model.files.is_empty());
+            assert_eq!(model.dests, replacement.destinations);
+            assert!(model.preview.is_none() && model.rows.is_empty());
+            assert!(model.run.is_none() && model.total.is_none() && model.retrying.is_none());
+            assert!(!model.preview_details_open && !model.failed_only);
+        }
+
+        #[test]
+        fn opening_a_preview_result_cannot_admit_a_transfer() {
+            let mut model = Model {
+                preview: Some(PreviewSummary::default()),
+                status: "Preview ready".into(),
+                ..Default::default()
+            };
+            model.rows.insert(
+                0,
+                Row {
+                    state: "Copied and verified".into(),
+                    ..Default::default()
+                },
+            );
+            model.invalidate_preview();
+            assert!(model.preview.is_none());
+            assert!(model.status.is_empty());
+            assert!(model.run.is_none());
+            assert_eq!(model.rows[&0].state, "Copied and verified");
+        }
     }
 }
 #[cfg(windows)]

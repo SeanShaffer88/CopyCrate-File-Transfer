@@ -5,6 +5,7 @@ Run `copycrate.exe queue.json --progress-json`. The final report still goes to s
 Each event adds `schema: 1` and an `event` label. Ignore unknown fields and event kinds. Event order is maintained within a transfer attempt. Separate transfers may interleave.
 
 - `scan-start` / `scan-end`: planning begins or succeeds. Scan end gives numbers of planned file and directory rows (including separate destinations).
+- `retry-selection`: emitted only with `--retry-failed`. Gives `selected` and `skipped_not_reverified`. Scan counts still describe the full plan; only selected IDs emit job events.
 - `job-start`: file transfer ID and exact source/target. IDs are unique within the run. Directory rows emit `job-end` only.
 - `phase-start`, `phase-progress`, `phase-end`: ID, attempt (starts at 1), phase label, bytes processed for that specific pass, and expected bytes observed at phase start. In-progress updates are limited to roughly one per 150 ms per active phase. Short passes may emit only start/end.
 - Copy writes the staging file and flushes it. Verification reads staging, existing targets, or the source, depending on the operation. Verification counters restart for each pass. An interrupted or failed phase may not emit an end event.
