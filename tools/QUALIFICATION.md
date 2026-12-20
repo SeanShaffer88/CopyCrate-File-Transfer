@@ -23,3 +23,13 @@ Use an existing scratch directory. The helper compares the verified local copy w
 This is a synthetic model of checkpoint binding, verified same-file continuation, and no-clobber publication. See its [limits](resume-proof/README.md). It is not part of the product or proof of native crash durability.
 
 Set-FluxitSendTo.ps1 is an optional user tool. See the [desktop guide](../docs/DESKTOP.md). It never runs automatically.
+
+## Windows recovery-session dialogs
+
+On a disposable, disconnected Windows 11 VirtualBox desktop with clipboard sharing disabled, put the reviewed candidate executables and pins JSON beside the script. Run with Windows PowerShell in STA mode:
+
+    powershell -NoProfile -STA -File .\Invoke-FluxitRecoveryUiProof.ps1 -DisposableInteractiveGuest
+
+The harness opens a real exclusive source lock, copies through the desktop GUI, saves a new recovery session in the native file dialog, closes Fluxit, relaunches it, opens the session without copying, releases the lock, then invokes Retry unresolved. It asserts that the earlier successful destination retains both its contents and sentinel modification time. The clipboard contains a synthetic path and is used only inside the disposable guest. Read the result through COM1; do not run this harness on the host. Verify exact executable hashes on both sides.
+
+Verified Windows 11 build 26200 against f8c5f699371c0cf43e8830ab728bd4f4b405699c (desktop SHA-256 fada09995d26cb7a27671b6e13f5b6c98d278530784867962becc06364fa6588). This is file-level retry after a clean close, not mid-file resume, abrupt termination recovery, or a general platform qualification.
