@@ -3,6 +3,10 @@
 mod window_fit;
 
 #[cfg(windows)]
+#[path = "desktop/send_to_shortcut.rs"]
+mod send_to_shortcut;
+
+#[cfg(windows)]
 mod win {
     use copycrate::exclude::Exclusions;
     use copycrate::presets::{
@@ -295,6 +299,7 @@ mod win {
         sequence_on: bool,
         active_job: Option<String>,
         jobs_message: Option<String>,
+        send_to_message: Option<String>,
         files: Vec<PathBuf>,
         dests: Vec<PathBuf>,
         exclude_names: Vec<String>,
@@ -629,6 +634,26 @@ mod win {
                         self.queue_message = None;
                         self.refresh_presets();
                     }
+                    ui.collapsing("Explorer Send To shortcut", |ui| {
+                        ui.label("Optional. Opens selected files for review only.");
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, add) in [
+                                ("Add Send To shortcut", true),
+                                ("Remove Send To shortcut", false),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    self.send_to_message = Some(
+                                        crate::send_to_shortcut::change(add)
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|error| format!("Shortcut unchanged: {error}")),
+                                    );
+                                }
+                            }
+                        });
+                        if let Some(message) = &self.send_to_message {
+                            ui.label(message);
+                        }
+                    });
                     let heading = format!("Exclusions ({})", self.exclude_names.len());
                     ui.collapsing(heading, |ui| {
                         ui.label("Skip matching names inside folders. Explicit source selections stay included.");
