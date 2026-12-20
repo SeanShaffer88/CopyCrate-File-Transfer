@@ -284,6 +284,7 @@ mod win {
         pending_jobs: Vec<PendingJob>,
         jobs_open: bool,
         advanced_open: bool,
+        recovery_open: bool,
         close_while_busy: bool,
         sequence_on: bool,
         active_job: Option<String>,
@@ -542,6 +543,34 @@ mod win {
                     }).inner
                 }).inner;
                 ui.separator();
+                if self.recovery_open {
+                    ui.heading("Recovery files");
+                    ui.label("Open for review. Nothing copies until you choose Retry unresolved.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Open recovery session").clicked()
+                            && let Some(path) = self.queue_dialog("Open recovery session").pick_file()
+                        {
+                            self.open_recovery_session(&path);
+                        }
+                        if ui.add_enabled(self.recovery_report.is_some(), egui::Button::new("Save new recovery session")).clicked()
+                            && let Some(path) = self.queue_dialog("Save new recovery session").set_file_name("recovery.json").save_file()
+                        {
+                            self.save_recovery_session(&path);
+                        }
+                    });
+                    if let Some(message) = &self.queue_message {
+                        ui.label(message);
+                    }
+                    ui.separator();
+                    if ui.button("Back to advanced").clicked() {
+                        self.recovery_open = false;
+                    }
+                    return close;
+                }
+                if ui.button("Recovery files").clicked() {
+                    self.recovery_open = true;
+                    ctx.request_repaint();
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("advanced-body")
                     .max_height((available.y - 80.0).max(135.0))
@@ -584,21 +613,6 @@ mod win {
                             self.advanced_open = false;
                             self.load_retry_report(&path);
                         }
-                    });
-                    ui.collapsing("Recovery files", |ui| {
-                        ui.label("A recovery session keeps the queue and its last retry report in one file. Opening it does not copy files.");
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Open recovery session").clicked()
-                                && let Some(path) = self.queue_dialog("Open recovery session").pick_file()
-                            {
-                                self.open_recovery_session(&path);
-                            }
-                            if ui.add_enabled(self.recovery_report.is_some(), egui::Button::new("Save new recovery session")).clicked()
-                                && let Some(path) = self.queue_dialog("Save new recovery session").set_file_name("recovery.json").save_file()
-                            {
-                                self.save_recovery_session(&path);
-                            }
-                        });
                     });
                     if ui.button("Favorites and presets").clicked() {
                         self.presets_open = true;
@@ -1274,6 +1288,7 @@ mod win {
                             self.launch(self.queue(), false);
                         }
                         if ui.button("Advanced").clicked() {
+                            self.recovery_open = false;
                             self.advanced_open = true;
                         }
                     });
