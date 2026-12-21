@@ -1110,7 +1110,9 @@ mod win {
         }
         fn matching_results(&self) -> impl Iterator<Item = (&usize, &Row)> {
             self.rows.iter().filter(|(_, r)| r.needs_attention()).chain(
-                self.rows.iter().filter(|(_, r)| !self.failed_only && !r.needs_attention()),
+                self.rows
+                    .iter()
+                    .filter(|(_, r)| !self.failed_only && !r.needs_attention()),
             )
         }
         fn apply(&mut self, e: Event) {
@@ -1397,35 +1399,41 @@ mod win {
 
     impl Model {
         fn transfer_buttons(&mut self, ui: &mut egui::Ui) {
-        if let Some(run) = &mut self.run
-            && !run.preview
-        {
-            if ui
-                .add_enabled(!run.stop_requested, egui::Button::new(if run.paused { "Resume" } else { "Pause" }))
-                .clicked()
+            if let Some(run) = &mut self.run
+                && !run.preview
             {
-                let result = if run.paused {
-                    fs::remove_file(&run.pause)
-                } else {
-                    fs::write(&run.pause, [])
-                };
-                match result {
-                    Ok(()) => run.paused = !run.paused,
-                    Err(e) => self.error = Some(e.to_string()),
+                if ui
+                    .add_enabled(
+                        !run.stop_requested,
+                        egui::Button::new(if run.paused { "Resume" } else { "Pause" }),
+                    )
+                    .clicked()
+                {
+                    let result = if run.paused {
+                        fs::remove_file(&run.pause)
+                    } else {
+                        fs::write(&run.pause, [])
+                    };
+                    match result {
+                        Ok(()) => run.paused = !run.paused,
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                }
+                if ui
+                    .add_enabled(!run.stop_requested, egui::Button::new("Stop"))
+                    .clicked()
+                {
+                    match fs::write(&run.stop, []) {
+                        Ok(()) => run.stop_requested = true,
+                        Err(err) => self.error = Some(format!("Cannot request stop: {err}")),
+                    }
+                }
+                if run.stop_requested {
+                    ui.label("Stop requested. The active I/O operation may still finish.");
+                } else if run.paused {
+                    ui.label("Pause requested. The active I/O operation may still finish.");
                 }
             }
-            if ui.add_enabled(!run.stop_requested, egui::Button::new("Stop")).clicked() {
-                match fs::write(&run.stop, []) {
-                    Ok(()) => run.stop_requested = true,
-                    Err(err) => self.error = Some(format!("Cannot request stop: {err}")),
-                }
-            }
-            if run.stop_requested {
-                ui.label("Stop requested. The active I/O operation may still finish.");
-            } else if run.paused {
-                ui.label("Pause requested. The active I/O operation may still finish.");
-            }
-        }
         }
 
         fn render(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>) {
@@ -1819,7 +1827,10 @@ mod win {
             }
             let path = Path::new(&args[1]);
             model.accept_queue(document::read(path)?, path);
-        } else if args.first().is_some_and(|a| a == "--copy-task" || a == "--review-sources") {
+        } else if args
+            .first()
+            .is_some_and(|a| a == "--copy-task" || a == "--review-sources")
+        {
             model.surface = Surface::CopyTask;
             let selection = if args[0] == "--copy-task" {
                 copy_task_args(&args[1..])
@@ -1839,7 +1850,11 @@ mod win {
         let compact = model.surface == Surface::CopyTask;
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size(if compact { [570.0, 330.0] } else { [780.0, 540.0] })
+                .with_inner_size(if compact {
+                    [570.0, 330.0]
+                } else {
+                    [780.0, 540.0]
+                })
                 .with_min_inner_size([420.0, 285.0]),
             ..Default::default()
         };
@@ -1898,11 +1913,10 @@ mod win {
                 let scale = percent as f32 / 100.0;
                 // 1366x768 minus a conservative allowance for taskbar and non-client chrome;
                 // cap at the size a user can start with in the desktop.
-                let extent = egui::vec2(
-                    (1320.0 / scale).min(780.0),
-                    (586.0 / scale).min(540.0),
+                let extent = egui::vec2((1320.0 / scale).min(780.0), (586.0 / scale).min(540.0));
+                let url = PathBuf::from(
+                    r"C:\Synthetic\Inputs with a deliberately long file label\selected.bin",
                 );
-                let url = PathBuf::from(r"C:\Synthetic\Inputs with a deliberately long file label\selected.bin");
                 for stage in 0..3 {
                     let mut model = Model {
                         files: vec![url.clone()],
@@ -1935,22 +1949,45 @@ mod win {
                     for _ in 0..3 {
                         output = ctx.run(raw.clone(), |ctx| model.render(ctx, None));
                     }
-                    let tree = output.platform_output.accesskit_update.expect("desktop tree");
+                    let tree = output
+                        .platform_output
+                        .accesskit_update
+                        .expect("desktop tree");
                     let expected: &[&str] = if stage == 2 {
-                        &["Close advanced", "Open recovery session", "Save new recovery session", "Back to advanced"]
+                        &[
+                            "Close advanced",
+                            "Open recovery session",
+                            "Save new recovery session",
+                            "Back to advanced",
+                        ]
                     } else {
-                        &["Preview transfer", "Copy and verify", "Advanced", "Retry unresolved"]
+                        &[
+                            "Preview transfer",
+                            "Copy and verify",
+                            "Advanced",
+                            "Retry unresolved",
+                        ]
                     };
                     for label in expected {
-                        let node = tree.nodes.iter().map(|(_, node)| node).find(|node| {
-                            node.role() == Role::Button && node.label() == Some(*label)
-                        }).unwrap_or_else(|| panic!("missing {label} at {percent}% stage {stage}"));
+                        let node = tree
+                            .nodes
+                            .iter()
+                            .map(|(_, node)| node)
+                            .find(|node| {
+                                node.role() == Role::Button && node.label() == Some(*label)
+                            })
+                            .unwrap_or_else(|| {
+                                panic!("missing {label} at {percent}% stage {stage}")
+                            });
                         let b = node.bounds().expect("button geometry");
                         assert!(
-                            !node.is_hidden() && b.x0 >= -0.01 && b.y0 >= -0.01
+                            !node.is_hidden()
+                                && b.x0 >= -0.01
+                                && b.y0 >= -0.01
                                 && b.x1 <= extent.x as f64 + 0.01
                                 && b.y1 <= extent.y as f64 + 0.01
-                                && b.x1 > b.x0 && b.y1 > b.y0,
+                                && b.x1 > b.x0
+                                && b.y1 > b.y0,
                             "{label} at {percent}% stage {stage}: {b:?} in {extent:?}"
                         );
                     }
@@ -1968,7 +2005,9 @@ mod win {
             let (files, dests) = copy_task_args(&[flag("--"), src.clone(), src.clone()]).unwrap();
             assert_eq!(files.len(), 1);
             assert!(dests.is_empty());
-            let (files, dests) = copy_task_args(&[flag("--destination"), dest.clone(), flag("--"), src.clone()]).unwrap();
+            let (files, dests) =
+                copy_task_args(&[flag("--destination"), dest.clone(), flag("--"), src.clone()])
+                    .unwrap();
             assert_eq!(dests, [root.path()]);
             for invalid in [
                 vec![src.clone()],
@@ -1978,7 +2017,12 @@ mod win {
             ] {
                 assert!(copy_task_args(&invalid).is_err(), "accepted {invalid:?}");
             }
-            let task = Model { surface: Surface::CopyTask, files, dests, ..Default::default() };
+            let task = Model {
+                surface: Surface::CopyTask,
+                files,
+                dests,
+                ..Default::default()
+            };
             assert!(task.run.is_none());
             assert_eq!(task.task_stage(), TaskStage::Ready);
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -1989,13 +2033,22 @@ mod win {
             apply_desktop_style(&ctx);
             ctx.enable_accesskit();
             let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(570.0, 330.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(570.0, 330.0),
+                )),
                 ..Default::default()
             };
             let _ = ctx.run(raw.clone(), |ctx| model.render(ctx, None));
-            ctx.run(raw, |ctx| model.render(ctx, None)).platform_output.accesskit_update.unwrap().nodes
-                .into_iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
-                .filter_map(|(_, n)| n.label().map(str::to_owned)).collect()
+            ctx.run(raw, |ctx| model.render(ctx, None))
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
+                .filter_map(|(_, n)| n.label().map(str::to_owned))
+                .collect()
         }
 
         #[test]
@@ -2008,7 +2061,13 @@ mod win {
             };
             let has = |buttons: &[String], key: &str| buttons.iter().any(|s| s == key);
             let no_workspace = |names: &[String]| {
-                for hidden in ["Advanced", "Preview transfer", "Favorites and presets", "Recovery files", "Add destination."] {
+                for hidden in [
+                    "Advanced",
+                    "Preview transfer",
+                    "Favorites and presets",
+                    "Recovery files",
+                    "Add destination.",
+                ] {
                     assert!(!has(names, hidden), "{hidden} leaked into task surface");
                 }
                 assert!(!names.iter().any(|n| n.starts_with("Queued jobs")));
@@ -2024,13 +2083,22 @@ mod win {
 
             let (_tx, rx) = mpsc::sync_channel(1);
             task.run = Some(Running {
-                rx, pause: root.path().join("pause"), stop: root.path().join("stop"),
-                paused: false, stop_requested: false, skip_dir: root.path().to_owned(), preview: false,
+                rx,
+                pause: root.path().join("pause"),
+                stop: root.path().join("stop"),
+                paused: false,
+                stop_requested: false,
+                skip_dir: root.path().to_owned(),
+                preview: false,
             });
             task.apply(event(serde_json::json!({"event":"job-start","id":0,"source":"source.bin","target":"target.bin"})));
             let copying = task_buttons(&mut task);
             no_workspace(&copying);
-            assert!(has(&copying, "Pause") && has(&copying, "Stop") && has(&copying, "Show Current Transfer"));
+            assert!(
+                has(&copying, "Pause")
+                    && has(&copying, "Stop")
+                    && has(&copying, "Show Current Transfer")
+            );
             assert!(!has(&copying, "Copy and Verify") && !has(&copying, "Change Destination"));
             assert!(!has(&copying, "Skip This File"));
             task.task_current_open = true;
@@ -2048,8 +2116,13 @@ mod win {
             task.evictable_rows.clear();
             let (_tx, rx) = mpsc::sync_channel(1);
             task.run = Some(Running {
-                rx, pause: root.path().join("pause"), stop: root.path().join("stop"),
-                paused: false, stop_requested: false, skip_dir: root.path().to_owned(), preview: false,
+                rx,
+                pause: root.path().join("pause"),
+                stop: root.path().join("stop"),
+                paused: false,
+                stop_requested: false,
+                skip_dir: root.path().to_owned(),
+                preview: false,
             });
             task.notice(Notice::Report(Ok(vec![2])));
             task.notice(Notice::Exit(Ok(0)));
@@ -2070,8 +2143,13 @@ mod win {
                     dests: vec![root.path().join("dest")],
                     recovery_report: Some(Arc::new(vec![1])),
                     run: Some(Running {
-                        rx, pause: root.path().join("pause"), stop: root.path().join("stop"),
-                        paused: false, stop_requested: false, skip_dir: root.path().to_owned(), preview: false,
+                        rx,
+                        pause: root.path().join("pause"),
+                        stop: root.path().join("stop"),
+                        paused: false,
+                        stop_requested: false,
+                        skip_dir: root.path().to_owned(),
+                        preview: false,
                     }),
                     ..Default::default()
                 };
@@ -2087,7 +2165,11 @@ mod win {
                     assert!(error.contains("No complete transfer report"));
                 }
                 let buttons = task_buttons(&mut task);
-                assert!(!buttons.iter().any(|b| b == "Copy and Verify" || b == "Retry Unresolved"));
+                assert!(
+                    !buttons
+                        .iter()
+                        .any(|b| b == "Copy and Verify" || b == "Retry Unresolved")
+                );
             }
         }
 
@@ -2122,7 +2204,9 @@ mod win {
             m.skip_one(id);
             assert!(root.path().join(id.to_string()).is_file());
             assert!(m.active_rows[&id].skip_pending);
-            m.apply(event(json!({"event":"job-end","id":id,"status":"failed","error":TRANSFER_SKIPPED})));
+            m.apply(event(
+                json!({"event":"job-end","id":id,"status":"failed","error":TRANSFER_SKIPPED}),
+            ));
             assert!(m.active_rows.is_empty());
             assert_eq!(m.attention_count(), 1);
             assert_eq!(m.matching_results().next().unwrap().0, &id);
@@ -2139,12 +2223,19 @@ mod win {
                 m.apply(event(json!({"event":"job-end","id":id,"status":"copied"})));
             }
             let id = RETAINED_ROWS;
-            m.apply(event(json!({"event":"job-end","id":id,"status":"failed","error":"File locked"})));
+            m.apply(event(
+                json!({"event":"job-end","id":id,"status":"failed","error":"File locked"}),
+            ));
             assert_eq!(m.attention_count(), 1);
-            assert_eq!(m.matching_results().take(VISIBLE_RESULTS).next().unwrap().0, &id);
+            assert_eq!(
+                m.matching_results().take(VISIBLE_RESULTS).next().unwrap().0,
+                &id
+            );
             assert_eq!(m.omitted_rows, 1);
-            for id in RETAINED_ROWS+1..RETAINED_ROWS*2+1 {
-                m.apply(event(json!({"event":"job-end","id":id,"status":"failed","error":"File locked"})));
+            for id in RETAINED_ROWS + 1..RETAINED_ROWS * 2 + 1 {
+                m.apply(event(
+                    json!({"event":"job-end","id":id,"status":"failed","error":"File locked"}),
+                ));
             }
             assert_eq!(m.rows.len(), RETAINED_ROWS);
             assert_eq!(m.attention_count(), RETAINED_ROWS + 1);
