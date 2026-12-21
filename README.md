@@ -2,7 +2,7 @@
 
 Fluxit Copier is a free, open-source file copier for Windows 11 x64. It verifies each copy with BLAKE3 and leaves existing files alone by default. It runs offline and needs no installer.
 
-**[Download Fluxit Beta 3](https://github.com/SeanShaffer88/Fluxit-File-Transfer/releases/tag/v0.1.0-beta.3)** · [Desktop guide](docs/DESKTOP.md) · [Roadmap](ROADMAP.md)
+**[Download Fluxit Beta 3](https://github.com/SeanShaffer88/Fluxit-Copier/releases/tag/v0.1.0-beta.3)** · [Desktop guide](docs/DESKTOP.md) · [Roadmap](ROADMAP.md)
 
 ## Quick start
 
@@ -33,4 +33,4 @@ Use Rust 1.100 and the MSVC linker to build the published renderer:
 cargo build --locked --release --features desktop-dx12-pilot --bins
 ```
 
-[MIT license](LICENSE) · [Report an issue](https://github.com/SeanShaffer88/Fluxit-File-Transfer/issues)
+[MIT license](LICENSE) · [Report an issue](https://github.com/SeanShaffer88/Fluxit-Copier/issues)
