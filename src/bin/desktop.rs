@@ -1317,6 +1317,12 @@ mod win {
     impl eframe::App for Model {
         fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
             self.window_fit.observe(ctx, frame);
+            self.render(ctx);
+        }
+    }
+
+    impl Model {
+        fn render(&mut self, ctx: &egui::Context) {
             for _ in 0..512 {
                 let Some(run) = &self.run else {
                     break;
@@ -1663,6 +1669,16 @@ mod win {
         Ok(files)
     }
 
+    fn apply_desktop_style(ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        for size in style.text_styles.values_mut() {
+            size.size *= 1.12;
+        }
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(9.0, 4.0);
+        ctx.set_style(style);
+    }
+
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if args.first().is_some_and(|a| a == "--controller-test") {
@@ -1760,13 +1776,7 @@ mod win {
                         adapter.backend, adapter.device_type
                     );
                 }
-                let mut style = (*creation.egui_ctx.style()).clone();
-                for size in style.text_styles.values_mut() {
-                    size.size *= 1.12;
-                }
-                style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-                style.spacing.button_padding = egui::vec2(9.0, 4.0);
-                creation.egui_ctx.set_style(style);
+                apply_desktop_style(&creation.egui_ctx);
                 Ok(Box::new(model))
             }),
         )?;
@@ -1778,6 +1788,76 @@ mod win {
 
         fn event(value: serde_json::Value) -> Event {
             serde_json::from_value(value).unwrap()
+        }
+
+        // The same production layout and style, at logical client sizes that correspond
+        // to Windows scaling. This does not stand in for a native HWND, Tab or Narrator check.
+        #[test]
+        fn primary_and_recovery_controls_fit_at_scaled_client_sizes() {
+            use egui::accesskit::Role;
+
+            for percent in [100, 125, 150, 200] {
+                let scale = percent as f32 / 100.0;
+                // 1366x768 minus a conservative allowance for taskbar and non-client chrome;
+                // cap at the size a user can start with in the desktop.
+                let extent = egui::vec2(
+                    (1320.0 / scale).min(780.0),
+                    (586.0 / scale).min(540.0),
+                );
+                let url = PathBuf::from(r"C:\Synthetic\Inputs with a deliberately long file label\selected.bin");
+                for stage in 0..3 {
+                    let mut model = Model {
+                        files: vec![url.clone()],
+                        dests: vec![PathBuf::from(r"C:\Synthetic\Destination")],
+                        preview: (stage == 1).then(|| PreviewSummary {
+                            conflicts: 50,
+                            ..Default::default()
+                        }),
+                        preview_details_open: stage == 1,
+                        advanced_open: stage == 2,
+                        recovery_open: stage == 2,
+                        recovery_report: Some(Arc::new(vec![])),
+                        ..Model::default()
+                    };
+                    let ctx = egui::Context::default();
+                    apply_desktop_style(&ctx);
+                    ctx.enable_accesskit();
+                    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, extent);
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(rect),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .expect("root viewport")
+                        .native_pixels_per_point = Some(scale);
+
+                    // Modal first-frame geometry still depends on an initial measurement.
+                    let mut output = ctx.run(raw.clone(), |ctx| model.render(ctx));
+                    for _ in 0..3 {
+                        output = ctx.run(raw.clone(), |ctx| model.render(ctx));
+                    }
+                    let tree = output.platform_output.accesskit_update.expect("desktop tree");
+                    let expected: &[&str] = if stage == 2 {
+                        &["Close advanced", "Open recovery session", "Save new recovery session", "Back to advanced"]
+                    } else {
+                        &["Preview transfer", "Copy and verify", "Advanced", "Retry unresolved"]
+                    };
+                    for label in expected {
+                        let node = tree.nodes.iter().map(|(_, node)| node).find(|node| {
+                            node.role() == Role::Button && node.label() == Some(*label)
+                        }).unwrap_or_else(|| panic!("missing {label} at {percent}% stage {stage}"));
+                        let b = node.bounds().expect("button geometry");
+                        assert!(
+                            !node.is_hidden() && b.x0 >= -0.01 && b.y0 >= -0.01
+                                && b.x1 <= extent.x as f64 + 0.01
+                                && b.y1 <= extent.y as f64 + 0.01
+                                && b.x1 > b.x0 && b.y1 > b.y0,
+                            "{label} at {percent}% stage {stage}: {b:?} in {extent:?}"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]
