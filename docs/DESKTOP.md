@@ -21,12 +21,8 @@ Start in **From** and **To**. **Advanced** holds saved queues and jobs, presets,
 
 ## Optional Explorer Send to
 
-The source tree includes **tools/Set-FluxitSendTo.ps1**. It adds only a shortcut in the current user's **Send to** menu. It does not change Explorer defaults or register a shell extension. Use **-WhatIf** to preview either action.
+Open **Advanced → Explorer Send To shortcut → Add Send To shortcut**. No script or administrator access is needed. In Windows 11 File Explorer, right-click the selected files and open **Show more options → Send to → Fluxit (review sources)**. If Explorer already shows the classic menu, use **Send to** directly.
 
-    .\tools\Set-FluxitSendTo.ps1 -Action Install -DesktopExe 'E:\Apps\Fluxit\copycrate-desktop.exe' -WhatIf
-    .\tools\Set-FluxitSendTo.ps1 -Action Install -DesktopExe 'E:\Apps\Fluxit\copycrate-desktop.exe'
-    .\tools\Set-FluxitSendTo.ps1 -Action Remove -DesktopExe 'E:\Apps\Fluxit\copycrate-desktop.exe'
-
-**Fluxit (review sources)** opens the selected paths in the editor without choosing a destination or starting a copy. Review the inputs, choose a destination, and then preview or copy. The helper refuses to replace an existing shortcut or remove a shortcut for another Fluxit path.
+**Fluxit (review sources)** opens the selected paths in the editor without choosing a destination or starting a copy. Review the inputs, choose a destination, and then preview or copy. Use **Remove Send To shortcut** before moving the portable app. Fluxit does not replace an existing entry or remove one for another executable path. Windows Copy and Move defaults stay unchanged.
 
 Build both EXEs from the same source with cargo build --release --locked --features desktop --bins. Opening an existing queue from the command line for review uses copycrate-desktop.exe --open-queue followed by the queue path. Source-only and design notes outside this page may describe older pilots or future features, not this release.

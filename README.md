@@ -7,10 +7,12 @@ Fluxit, formerly CopyCrate, copies files and folders without overwriting files a
 1. Open **copycrate-desktop.exe**. Add files or folders and at least one existing destination folder.
 2. Select **Preview transfer**. Check planned copies, folders, and conflicts. Preview does not create transfer files or folders.
 3. Select **Copy and verify**. Fluxit verifies staged file contents before it commits the copy. Existing files are not overwritten.
-4. If anything fails or you stop the job, fix the cause and select **Retry unresolved**. Previously successful items are skipped and are not verified again. To continue after closing the app, save the queue and the matching retry report, then open both when you return.
+4. If anything fails or you stop the job, fix the cause and select **Retry unresolved**. Previously successful items are skipped and are not verified again. To continue after closing the app, open **Advanced → Recovery files** and save a new recovery session. Reopen the session for review, then choose **Retry unresolved**.
 
 
 **Keep both** is optional. It copies a conflicting ordinary file to an unused sibling name without changing the existing file. **Queued jobs** runs saved or current queues one at a time and pauses the sequence when a job needs attention. An optional write limit is shared by workers in each job.
+
+For optional Explorer handoff, open **Advanced → Explorer Send To shortcut**. Sending a selection to Fluxit fills the source list only. It does not choose a destination or start a transfer.
 
 See the [desktop guide](docs/DESKTOP.md) for exact controls, limits, and build steps.
 
@@ -31,7 +33,7 @@ Use **--keep-both** to opt in for a new job, or **--limit-mib 8** to cap its com
 
 ## Limits
 
-- Copy only. No Move, delete-source, existing-file replacement, installer, Explorer registration, or automatic shell integration.
+- Copy only. No Move, delete-source, existing-file replacement, installer, default Explorer handlers, shell extension, or automatic copying from Explorer.
 - Pause and Stop are cooperative. Retry starts an unfinished file from the beginning, not at its last byte.
 - Preview is a snapshot. Paths, permissions, free space, and file contents may change before Copy.
 - Not a backup tool. Broad ACL, alternate-stream, sparse-file, and system metadata fidelity are not promised. See [NTFS fidelity and the optional origin-marker setting](docs/NTFS-FIDELITY.md).
