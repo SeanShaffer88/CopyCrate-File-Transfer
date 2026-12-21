@@ -1,26 +1,36 @@
 # Fluxit
 
-Fluxit is a portable, offline file copier for Windows 11 x64. It verifies copied bytes and does not overwrite existing files. This beta uses Direct3D 12. Keep both executables together after you extract the ZIP.
+Fluxit is a free, open-source file copier for Windows 11 x64. It verifies each copy with BLAKE3 and leaves existing files alone by default. It runs offline and needs no installer.
 
-[Download Fluxit Beta 3](https://github.com/SeanShaffer88/CopyCrate-File-Transfer/releases/tag/v0.1.0-beta.3)
+**[Download Fluxit Beta 3](https://github.com/SeanShaffer88/Fluxit-File-Transfer/releases/tag/v0.1.0-beta.3)** · [Desktop guide](docs/DESKTOP.md) · [Roadmap](ROADMAP.md)
 
-1. Open **copycrate-desktop.exe**. Add sources and an existing destination folder.
-2. Select **Preview transfer** to check the plan without creating transfer files.
+## Quick start
+
+1. Extract the ZIP and keep both executables together. Open **`copycrate-desktop.exe`**. The current ZIP still uses the old executable names.
+2. Add files or folders and choose an existing destination. Select **Preview transfer** to check the plan without writing transfer files.
 3. Select **Copy and verify**. Fluxit verifies the staged file before it commits the copy.
-4. If a row fails, resolve the cause and select **Retry unresolved**. Successful files are not recopied or rechecked. In **Advanced → Recovery files**, save the queue and validation report together to continue later.
+4. If a row fails, fix the cause and select **Retry unresolved**. Earlier successes are not recopied or rechecked. In **Advanced → Recovery files**, save the queue and report together to reopen the job later.
 
-The optional **Send To** shortcut opens a selection for review; it never starts a transfer or changes Explorer’s default Copy or Move. See the [desktop guide](docs/DESKTOP.md) for controls and limitations.
+The optional **Send To** shortcut opens the selected files for review. It does not start a copy or change Explorer’s default Copy or Move.
 
 ## Command line
 
-    copycrate.exe --source "C:\Test\Input folder" --destination "D:\Test\Output" --preview
+```powershell
+copycrate.exe --source "C:\Test\Input folder" --destination "D:\Test\Output" --preview
+```
 
-Remove **--preview** to copy. Repeat **--source** or **--destination** as needed. The CLI can also load a JSON queue, export reports and retry failed rows from a matching report.
+Remove `--preview` to copy. Repeat `--source` or `--destination` as needed. The CLI also accepts JSON queues, exports reports, and retries failed rows from a matching report.
 
-No Move, existing-file replacement, or resume at a byte offset after closing. Pause and Stop are cooperative. See [NTFS fidelity](docs/NTFS-FIDELITY.md) for metadata limits.
+## Beta limitations
 
-Build the published renderer on Windows with Rust 1.100 and the MSVC linker:
+Fluxit does not move files, replace existing files, or resume partway through an interrupted file after closing. Pause and Stop are cooperative. See [NTFS fidelity](docs/NTFS-FIDELITY.md) for metadata limits. The portable Windows build is unsigned and uses Direct3D 12.
 
-    cargo build --locked --release --features desktop-dx12-pilot --bins
+## Build from source
 
-The beta binaries are unsigned. [MIT license](LICENSE).
+Use Rust 1.100 and the MSVC linker to build the published renderer:
+
+```powershell
+cargo build --locked --release --features desktop-dx12-pilot --bins
+```
+
+[MIT license](LICENSE) · [Report an issue](https://github.com/SeanShaffer88/Fluxit-File-Transfer/issues)
