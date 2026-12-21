@@ -20,3 +20,14 @@ Transfer-engine behavior is shared with the workspace. The compact surface has n
 References: Code Sector [Main Screen](https://support.codesector.com/en/articles/8789947-main-screen), [Progress Panel](https://support.codesector.com/en/articles/9902730-progress-panel), [TeraCopy command line and SendTo](https://support.codesector.com/en/articles/8789945-teracopy-command-line). The controls are a deliberate first slice, not a claim of TeraCopy Pro parity. Move, replace, history, resume within an interrupted file, and default Windows shell takeover remain separate work.
 
 The rounded progress fill uses the Windows account accent through UISettings. Diagonal stripes move only during an active transfer and honor the Windows animation setting. The percentage stays visible as text, and Windows High Contrast removes the gradient and stripes.
+
+## Requirements before calling Fluxit a default copier
+
+TeraCopy documents taking over both Explorer paste and drag/drop. The currently verified Fluxit entry is a deliberate Send To action. Microsoft's documented [ICopyHookW](https://learn.microsoft.com/en-us/windows/win32/api/shlobj/nn-shlobj-icopyhookw) approves or vetoes folder and printer operations; it is not a general file-transfer replacement. [IFileOperation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation) is an API for the application initiating an operation, not evidence of a system-wide default selector.
+
+Do not label the Send To action a default takeover. Preserve ordinary Windows paste and drag/drop. Before shipping any opt-in native adapter, verify:
+- Copy and cut are distinguishable. Unsupported actions stay with Explorer; a Cut must not silently become a copy or delete a source.
+- Source items and destination are bound to a single request. An unavailable or non-file-system destination must not trigger a write.
+- No duplicate transfers if Explorer retries the handoff. Cancel or closing before Copy leaves both source and destination unchanged.
+- Standard-user opt-in and removal work in a clean VM. Decline, crash, upgrade, removal, and reboot must not break ordinary Explorer copying.
+- Headless replays remain synthetic. They do not establish real Explorer integration, mid-file crash recovery, or TeraCopy Pro parity.
