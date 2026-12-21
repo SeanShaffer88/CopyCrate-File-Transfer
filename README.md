@@ -2,6 +2,8 @@
 
 Fluxit is a portable, offline file copier for Windows 11 x64. It verifies copied bytes and does not overwrite existing files. This beta uses Direct3D 12. Keep both executables together after you extract the ZIP.
 
+[Download Fluxit Beta 3](https://github.com/SeanShaffer88/CopyCrate-File-Transfer/releases/tag/v0.1.0-beta.3)
+
 1. Open **copycrate-desktop.exe**. Add sources and an existing destination folder.
 2. Select **Preview transfer** to check the plan without creating transfer files.
 3. Select **Copy and verify**. Fluxit verifies the staged file before it commits the copy.
@@ -21,4 +23,4 @@ Build the published renderer on Windows with Rust 1.100 and the MSVC linker:
 
     cargo build --locked --release --features desktop-dx12-pilot --bins
 
-The beta binaries are unsigned. [MIT license](LICENSE).\n
+The beta binaries are unsigned. [MIT license](LICENSE).
