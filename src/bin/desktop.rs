@@ -1217,7 +1217,7 @@ mod win {
                         // A continuation may still hold its previous receipt. It does not
                         // describe files committed by this run, so do not offer it as a retry.
                         self.recovery_report = None;
-                        if self.error.is_none() && !matches!(&code, Err(_)) {
+                        if self.error.is_none() && code.is_ok() {
                             self.error = Some(
                                 "No complete transfer report was received. Check the destination before starting again."
                                     .into(),
