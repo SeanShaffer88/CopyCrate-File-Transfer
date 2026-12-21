@@ -15,7 +15,7 @@ Omit the destination to pick one in the app. The final separator is mandatory. T
 | Finished | Close | Sources, Results |
 | Needs attention | Retry Unresolved when a recovery report exists, Close | Sources; Results opens automatically after the run |
 
-Transfer-engine behavior is shared with the workspace. The compact surface has no Advanced menu, project queues, preset editor, multi-destination controls, or Explorer configuration. The current file progress describes the current pass, not end-to-end percentage or estimated time remaining.
+Transfer-engine behavior is shared with the workspace. The compact surface has no Advanced menu, project queues, preset editor, multi-destination controls, or Explorer configuration. The current file progress describes the current pass, not end-to-end percentage or estimated time remaining. If the worker exits without returning a fresh transfer report, the focused window shows **Transfer Needs Attention**, even on a zero exit code. It does not offer an earlier retry report as though it described the last attempt.
 
 References: Code Sector [Main Screen](https://support.codesector.com/en/articles/8789947-main-screen), [Progress Panel](https://support.codesector.com/en/articles/9902730-progress-panel), [TeraCopy command line and SendTo](https://support.codesector.com/en/articles/8789945-teracopy-command-line). The controls are a deliberate first slice, not a claim of TeraCopy Pro parity. Move, replace, history, resume within an interrupted file, and default Windows shell takeover remain separate work.
 

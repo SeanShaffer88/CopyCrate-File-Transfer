@@ -349,6 +349,7 @@ mod win {
         preset_name: String,
         saved_presets: Option<Vec<SavedPreset>>,
         recovery_report: Option<Arc<Vec<u8>>>,
+        task_report_received: bool,
         saved_session_for_review: bool,
         attempted_summary: Option<(usize, usize)>,
         stopped: bool,
@@ -1062,6 +1063,7 @@ mod win {
                         self.recovery_report = None;
                     }
                     self.attempted_summary = None;
+                    self.task_report_received = false;
                     self.saved_session_for_review = false;
                     self.excluded = 0;
                     self.stopped = false;
@@ -1202,11 +1204,26 @@ mod win {
             }
             match n {
                 Notice::Event(e) => self.apply(*e),
-                Notice::Report(Ok(report)) => self.recovery_report = Some(Arc::new(report)),
+                Notice::Report(Ok(report)) => {
+                    self.recovery_report = Some(Arc::new(report));
+                    self.task_report_received = true;
+                }
                 Notice::Report(Err(err)) => {
                     self.queue_message = Some(format!("Cannot keep retry report: {err}"))
                 }
                 Notice::Exit(code) => {
+                    let focused = self.surface == Surface::CopyTask;
+                    if focused && !self.task_report_received {
+                        // A continuation may still hold its previous receipt. It does not
+                        // describe files committed by this run, so do not offer it as a retry.
+                        self.recovery_report = None;
+                        if self.error.is_none() && !matches!(&code, Err(_)) {
+                            self.error = Some(
+                                "No complete transfer report was received. Check the destination before starting again."
+                                    .into(),
+                            );
+                        }
+                    }
                     let finished = matches!(&code, Ok(0))
                         && !self.stopped
                         && self.run.as_ref().is_some_and(|run| !run.stop_requested)
@@ -1231,7 +1248,17 @@ mod win {
                     if let Err(err) = code {
                         self.error = Some(err);
                     }
-                    if self.surface == Surface::CopyTask {
+                    if focused {
+                        if !finished
+                            && self.error.is_none()
+                            && !self.stopped
+                            && self.attention_count() == 0
+                        {
+                            self.error = Some(
+                                "Transfer completion could not be confirmed. Check the destination."
+                                    .into(),
+                            );
+                        }
                         self.task_results_open = self.task_stage() == TaskStage::NeedsAttention;
                     }
                     self.finish_queued_job(finished);
@@ -2010,7 +2037,7 @@ mod win {
             assert!(has(&task_buttons(&mut task), "Skip This File"));
 
             task.apply(event(serde_json::json!({"event":"job-end","id":0,"status":"failed","error":"Destination exists"})));
-            task.recovery_report = Some(Arc::new(vec![1]));
+            task.notice(Notice::Report(Ok(vec![1])));
             task.notice(Notice::Exit(Ok(1)));
             let failure = task_buttons(&mut task);
             no_workspace(&failure);
@@ -2019,11 +2046,49 @@ mod win {
 
             task.rows.clear();
             task.evictable_rows.clear();
+            let (_tx, rx) = mpsc::sync_channel(1);
+            task.run = Some(Running {
+                rx, pause: root.path().join("pause"), stop: root.path().join("stop"),
+                paused: false, stop_requested: false, skip_dir: root.path().to_owned(), preview: false,
+            });
+            task.notice(Notice::Report(Ok(vec![2])));
             task.notice(Notice::Exit(Ok(0)));
             let success = task_buttons(&mut task);
             no_workspace(&success);
             assert!(has(&success, "Show Results") && has(&success, "Close"));
             assert!(!has(&success, "Retry Unresolved"));
+        }
+
+        #[test]
+        fn focused_exit_without_fresh_report_never_shows_complete_or_retries_stale_results() {
+            let root = tempfile::tempdir().unwrap();
+            for code in [Ok(0), Ok(1), Ok(2), Err("Worker disconnected".into())] {
+                let (_tx, rx) = mpsc::sync_channel(1);
+                let mut task = Model {
+                    surface: Surface::CopyTask,
+                    files: vec![root.path().join("src")],
+                    dests: vec![root.path().join("dest")],
+                    recovery_report: Some(Arc::new(vec![1])),
+                    run: Some(Running {
+                        rx, pause: root.path().join("pause"), stop: root.path().join("stop"),
+                        paused: false, stop_requested: false, skip_dir: root.path().to_owned(), preview: false,
+                    }),
+                    ..Default::default()
+                };
+                let expect_original = code.is_err();
+                task.notice(Notice::Exit(code));
+                assert_eq!(task.task_stage(), TaskStage::NeedsAttention);
+                assert!(task.task_results_open);
+                assert!(!task.task_retry_ready());
+                let error = task.error.as_deref().unwrap();
+                if expect_original {
+                    assert_eq!(error, "Worker disconnected");
+                } else {
+                    assert!(error.contains("No complete transfer report"));
+                }
+                let buttons = task_buttons(&mut task);
+                assert!(!buttons.iter().any(|b| b == "Copy and Verify" || b == "Retry Unresolved"));
+            }
         }
 
         #[test]
