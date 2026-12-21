@@ -1,44 +1,24 @@
 # Fluxit
 
-Fluxit, formerly CopyCrate, copies files and folders without overwriting files at the destination. This copy-only beta is for Windows 11 x64. It is portable and works offline. Keep both EXEs together after extracting the ZIP.
+Fluxit is a portable, offline file copier for Windows 11 x64. It verifies copied bytes and does not overwrite existing files. This beta uses Direct3D 12. Keep both executables together after you extract the ZIP.
 
-## Copy with the desktop app
+1. Open **copycrate-desktop.exe**. Add sources and an existing destination folder.
+2. Select **Preview transfer** to check the plan without creating transfer files.
+3. Select **Copy and verify**. Fluxit verifies the staged file before it commits the copy.
+4. If a row fails, resolve the cause and select **Retry unresolved**. Successful files are not recopied or rechecked. In **Advanced → Recovery files**, save the queue and validation report together to continue later.
 
-1. Open **copycrate-desktop.exe**. Add files or folders and at least one existing destination folder.
-2. Select **Preview transfer**. Check planned copies, folders, and conflicts. Preview does not create transfer files or folders.
-3. Select **Copy and verify**. Fluxit verifies staged file contents before it commits the copy. Existing files are not overwritten.
-4. If anything fails or you stop the job, fix the cause and select **Retry unresolved**. Previously successful items are skipped and are not verified again. To continue after closing the app, save the queue and the matching retry report, then open both when you return.
-
-
-**Keep both** is optional. It copies a conflicting ordinary file to an unused sibling name without changing the existing file. **Queued jobs** runs saved or current queues one at a time and pauses the sequence when a job needs attention. An optional write limit is shared by workers in each job.
-
-See the [desktop guide](docs/DESKTOP.md) for exact controls, limits, and build steps.
+The optional **Send To** shortcut opens a selection for review; it never starts a transfer or changes Explorer’s default Copy or Move. See the [desktop guide](docs/DESKTOP.md) for controls and limitations.
 
 ## Command line
 
-The CLI retains its existing filename, **copycrate.exe**. Create the destination folder first. To preview a direct transfer:
-
     copycrate.exe --source "C:\Test\Input folder" --destination "D:\Test\Output" --preview
 
-Remove **--preview** to copy. Repeat **--source** or **--destination** as needed. Each source goes to each destination. You can also pass a UTF-8 JSON file with **files** and **destinations** arrays. The following PowerShell 7.4+ example keeps retry reports outside the transfer folders:
+Remove **--preview** to copy. Repeat **--source** or **--destination** as needed. The CLI can also load a JSON queue, export reports and retry failed rows from a matching report.
 
-    .\copycrate.exe queue.json --report retry-json > first.json
-    .\copycrate.exe queue.json --retry-failed first.json --report retry-next-json > next.json
+No Move, existing-file replacement, or resume at a byte offset after closing. Pause and Stop are cooperative. See [NTFS fidelity](docs/NTFS-FIDELITY.md) for metadata limits.
 
-Keep the source list, destinations, exclusions, and their order unchanged for a retry. Use only your own trusted reports. A report can expose local paths and does not prove previously copied bytes still match. Exit 0 means the selected work succeeded, 1 means at least one row failed or stopped, and 2 means an input or setup error.
+Build the published renderer on Windows with Rust 1.100 and the MSVC linker:
 
-Use **--keep-both** to opt in for a new job, or **--limit-mib 8** to cap its combined destination writes to about 8 MiB/s. Verify-existing mode and Keep both are separate choices. On retry, Fluxit uses the alternate filenames from the report, not a newly numbered copy.
+    cargo build --locked --release --features desktop-dx12-pilot --bins
 
-## Limits
-
-- Copy only. No Move, delete-source, existing-file replacement, installer, Explorer registration, or automatic shell integration.
-- Pause and Stop are cooperative. Retry starts an unfinished file from the beginning, not at its last byte.
-- Preview is a snapshot. Paths, permissions, free space, and file contents may change before Copy.
-- Not a backup tool. Broad ACL, alternate-stream, sparse-file, and system metadata fidelity are not promised. See [NTFS fidelity and the optional origin-marker setting](docs/NTFS-FIDELITY.md).
-- This preview has no signing certificate. See the release notes for tested configurations and limits.
-
-## Build and license
-
-On Windows with Rust 1.100 or a compatible stable toolchain and the MSVC linker, run **cargo build --release --locked --features desktop --bins**. Use **cargo test --locked --features desktop --all-targets** for the source tests. The desktop uses native Windows dialogs. The runtime does not require a browser engine.
-
-[MIT license](LICENSE).
+The beta binaries are unsigned. [MIT license](LICENSE).\n

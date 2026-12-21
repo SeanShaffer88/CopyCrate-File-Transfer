@@ -1,6 +1,6 @@
 # Fluxit desktop
 
-Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycrate-desktop.exe. The desktop starts that exact adjacent CLI without a command shell. There is no installer, automatic Explorer registration, or online service.
+The published Windows 11 x64 beta uses Direct3D 12. Extract the Windows x64 ZIP to a local folder. Keep copycrate.exe next to copycrate-desktop.exe. The desktop starts that exact adjacent CLI without a command shell. There is no installer, automatic Explorer registration, or online service.
 
 Start in **From** and **To**. **Advanced** holds saved queues and jobs, presets, recovery files, exclusions, and the write limit. Active options and results stay visible when Advanced closes. Preview transfer, Copy and verify, Advanced, and Retry unresolved stay at the top while the queue, expanded conflicts, and results scroll below. Advanced has a fixed close button. The application fits a normal window inside the available Windows work area when the monitor or scaling changes.
 
@@ -25,4 +25,4 @@ Open **Advanced → Explorer Send To shortcut → Add Send To shortcut**. No scr
 
 **Fluxit (review sources)** opens the selected paths in the editor without choosing a destination or starting a copy. Review the inputs, choose a destination, and then preview or copy. Use **Remove Send To shortcut** before moving the portable app. Fluxit does not replace an existing entry or remove one for another executable path. Windows Copy and Move defaults stay unchanged.
 
-Build both EXEs from the same source with cargo build --release --locked --features desktop --bins. Opening an existing queue from the command line for review uses copycrate-desktop.exe --open-queue followed by the queue path. Source-only and design notes outside this page may describe older pilots or future features, not this release.
+Build both EXEs from the same source with cargo build --release --locked --features desktop-dx12-pilot --bins. Opening an existing queue from the command line for review uses copycrate-desktop.exe --open-queue followed by the queue path. Source-only and design notes outside this page may describe older pilots or future features, not this release.
