@@ -1391,7 +1391,7 @@ mod win {
     impl eframe::App for Model {
         fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
             self.window_fit.observe(ctx, frame);
-            self.render(ctx);
+            self.render(ctx, Some(frame));
         }
     }
 
@@ -1428,7 +1428,7 @@ mod win {
         }
         }
 
-        fn render(&mut self, ctx: &egui::Context) {
+        fn render(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>) {
             for _ in 0..512 {
                 let Some(run) = &self.run else {
                     break;
@@ -1451,7 +1451,7 @@ mod win {
                 }
             }
             if self.surface == Surface::CopyTask {
-                self.render_copy_task(ctx);
+                self.render_copy_task(ctx, parent);
                 return;
             }
             egui::TopBottomPanel::top("transfer-actions").show(ctx, |ui| {
@@ -1931,9 +1931,9 @@ mod win {
                         .native_pixels_per_point = Some(scale);
 
                     // Modal first-frame geometry still depends on an initial measurement.
-                    let mut output = ctx.run(raw.clone(), |ctx| model.render(ctx));
+                    let mut output = ctx.run(raw.clone(), |ctx| model.render(ctx, None));
                     for _ in 0..3 {
-                        output = ctx.run(raw.clone(), |ctx| model.render(ctx));
+                        output = ctx.run(raw.clone(), |ctx| model.render(ctx, None));
                     }
                     let tree = output.platform_output.accesskit_update.expect("desktop tree");
                     let expected: &[&str] = if stage == 2 {
@@ -1992,8 +1992,8 @@ mod win {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(570.0, 330.0))),
                 ..Default::default()
             };
-            let _ = ctx.run(raw.clone(), |ctx| model.render(ctx));
-            ctx.run(raw, |ctx| model.render(ctx)).platform_output.accesskit_update.unwrap().nodes
+            let _ = ctx.run(raw.clone(), |ctx| model.render(ctx, None));
+            ctx.run(raw, |ctx| model.render(ctx, None)).platform_output.accesskit_update.unwrap().nodes
                 .into_iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
                 .filter_map(|(_, n)| n.label().map(str::to_owned)).collect()
         }

@@ -13,7 +13,7 @@ fn disclosure(ui: &mut egui::Ui, name: &str, open: &mut bool) -> bool {
 }
 
 impl Model {
-    pub(super) fn render_copy_task(&mut self, ctx: &egui::Context) {
+    pub(super) fn render_copy_task(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>) {
         let stage = self.task_stage();
         egui::TopBottomPanel::top("copy-task-actions").show(ctx, |ui| {
             ui.heading(match stage {
@@ -38,7 +38,7 @@ impl Model {
                         } else {
                             "Change Destination"
                         };
-                        self.task_destination_button(ui, destination_action);
+                        self.task_destination_button(ui, destination_action, parent);
                         if ui
                             .add_enabled(
                                 !self.files.is_empty() && self.dests.len() == 1,
@@ -69,7 +69,7 @@ impl Model {
                             && self.rows.is_empty()
                             && self.recovery_report.is_none()
                         {
-                            self.task_destination_button(ui, "Choose Another Destination");
+                            self.task_destination_button(ui, "Choose Another Destination", parent);
                         }
                         if ui.button("Close").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -107,15 +107,30 @@ impl Model {
         });
     }
 
-    fn task_destination_button(&mut self, ui: &mut egui::Ui, label: &str) {
-        if ui.button(label).clicked()
-            && let Some(target) = rfd::FileDialog::new().pick_folder()
-        {
-            self.queue_edited();
-            self.error = None;
-            self.status.clear();
-            self.stopped = false;
-            self.dests = vec![target];
+    fn task_destination_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        parent: Option<&eframe::Frame>,
+    ) {
+        let response = ui.button(label);
+        if response.clicked() {
+            let dialog = rfd::FileDialog::new();
+            let dialog = if let Some(parent) = parent {
+                dialog.set_parent(parent)
+            } else {
+                dialog
+            };
+            if let Some(target) = dialog.pick_folder() {
+                self.queue_edited();
+                self.error = None;
+                self.status.clear();
+                self.stopped = false;
+                self.dests = vec![target];
+            } else {
+                // Escape and Cancel should return to the control that opened the dialog.
+                response.request_focus();
+            }
         }
     }
 
