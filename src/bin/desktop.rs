@@ -183,6 +183,7 @@ mod win {
     }
     #[derive(Default)]
     struct Row {
+        progress: Option<(u64, u64)>,
         skip_pending: bool,
         source: Option<PathBuf>,
         target: Option<PathBuf>,
@@ -289,8 +290,28 @@ mod win {
                 && code == i32::from(self.conflicts > 0 || self.blocked > 0)
         }
     }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    enum Surface {
+        #[default]
+        Workspace,
+        CopyTask,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum TaskStage {
+        ChooseTarget,
+        Ready,
+        Running,
+        NeedsAttention,
+        Finished,
+    }
+
     #[derive(Default)]
     struct Model {
+        surface: Surface,
+        task_sources_open: bool,
+        task_current_open: bool,
+        task_results_open: bool,
         pending_jobs: Vec<PendingJob>,
         jobs_open: bool,
         advanced_open: bool,
@@ -333,6 +354,27 @@ mod win {
         stopped: bool,
     }
     impl Model {
+        fn task_stage(&self) -> TaskStage {
+            if self.run.is_some() {
+                TaskStage::Running
+            } else if self.dests.is_empty() {
+                TaskStage::ChooseTarget
+            } else if self.error.is_some() || self.stopped || self.attention_count() > 0 {
+                TaskStage::NeedsAttention
+            } else if self.status == "Finished" {
+                TaskStage::Finished
+            } else {
+                TaskStage::Ready
+            }
+        }
+
+        fn task_retry_ready(&self) -> bool {
+            self.task_stage() == TaskStage::NeedsAttention
+                && !self.files.is_empty()
+                && self.dests.len() == 1
+                && self.recovery_report.is_some()
+        }
+
         fn enqueue(&mut self, name: String, queue: Queue) {
             let job = PendingJob {
                 name,
@@ -1105,6 +1147,7 @@ mod win {
                     match e.event.as_str() {
                         "job-start" => {
                             row.skip_pending = false;
+                            row.progress = None;
                             row.state = "Preparing".into();
                         }
                         "phase-start" | "phase-progress" => {
@@ -1113,8 +1156,9 @@ mod win {
                             } else {
                                 "Verifying"
                             };
-                            row.state = match (e.bytes, e.expected_bytes) {
-                                (Some(bytes), Some(expected)) => {
+                            row.progress = e.bytes.zip(e.expected_bytes);
+                            row.state = match row.progress {
+                                Some((bytes, expected)) => {
                                     format!("{label} ({bytes} of {expected} bytes in this pass)")
                                 }
                                 _ => label.into(),
@@ -1186,6 +1230,9 @@ mod win {
                     .into();
                     if let Err(err) = code {
                         self.error = Some(err);
+                    }
+                    if self.surface == Surface::CopyTask {
+                        self.task_results_open = self.task_stage() == TaskStage::NeedsAttention;
                     }
                     self.finish_queued_job(finished);
                 }
@@ -1322,6 +1369,38 @@ mod win {
     }
 
     impl Model {
+        fn transfer_buttons(&mut self, ui: &mut egui::Ui) {
+        if let Some(run) = &mut self.run
+            && !run.preview
+        {
+            if ui
+                .add_enabled(!run.stop_requested, egui::Button::new(if run.paused { "Resume" } else { "Pause" }))
+                .clicked()
+            {
+                let result = if run.paused {
+                    fs::remove_file(&run.pause)
+                } else {
+                    fs::write(&run.pause, [])
+                };
+                match result {
+                    Ok(()) => run.paused = !run.paused,
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+            }
+            if ui.add_enabled(!run.stop_requested, egui::Button::new("Stop")).clicked() {
+                match fs::write(&run.stop, []) {
+                    Ok(()) => run.stop_requested = true,
+                    Err(err) => self.error = Some(format!("Cannot request stop: {err}")),
+                }
+            }
+            if run.stop_requested {
+                ui.label("Stop requested. The active I/O operation may still finish.");
+            } else if run.paused {
+                ui.label("Pause requested. The active I/O operation may still finish.");
+            }
+        }
+        }
+
         fn render(&mut self, ctx: &egui::Context) {
             for _ in 0..512 {
                 let Some(run) = &self.run else {
@@ -1343,6 +1422,10 @@ mod win {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.close_while_busy = true;
                 }
+            }
+            if self.surface == Surface::CopyTask {
+                self.render_copy_task(ctx);
+                return;
             }
             egui::TopBottomPanel::top("transfer-actions").show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1412,7 +1495,7 @@ mod win {
                     for (id, row) in &self.active_rows {
                         ui.push_id(id, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.strong(&row.state);
+                                if row.progress.is_none() { ui.strong(&row.state); }
                                 if let Some(src) = &row.source {
                                     ui.label(src.file_name().unwrap_or(src.as_os_str()).to_string_lossy())
                                         .on_hover_text(src.display().to_string());
@@ -1429,41 +1512,17 @@ mod win {
                                     skip = Some(*id);
                                 }
                             });
+                            if let Some((bytes, total)) = row.progress.filter(|(_, total)| *total > 0) {
+                                let moving = self.run.as_ref().is_some_and(|r| !r.paused && !r.stop_requested);
+                                progress_style::paint(ui, (bytes as f64 / total as f64) as f32, &row.state, moving);
+                            }
                         });
                     }
                     if let Some(id) = skip {
                         self.skip_one(id);
                     }
                 }
-                if let Some(run) = &mut self.run
-                    && !run.preview
-                {
-                    if ui
-                        .add_enabled(!run.stop_requested, egui::Button::new(if run.paused { "Resume" } else { "Pause" }))
-                        .clicked()
-                    {
-                        let result = if run.paused {
-                            fs::remove_file(&run.pause)
-                        } else {
-                            fs::write(&run.pause, [])
-                        };
-                        match result {
-                            Ok(()) => run.paused = !run.paused,
-                            Err(e) => self.error = Some(e.to_string()),
-                        }
-                    }
-                    if ui.add_enabled(!run.stop_requested, egui::Button::new("Stop")).clicked() {
-                        match fs::write(&run.stop, []) {
-                            Ok(()) => run.stop_requested = true,
-                            Err(err) => self.error = Some(format!("Cannot request stop: {err}")),
-                        }
-                    }
-                    if run.stop_requested {
-                        ui.label("Stop requested. The active I/O operation may still finish.");
-                    } else if run.paused {
-                        ui.label("Pause requested. The active I/O operation may still finish.");
-                    }
-                }
+                self.transfer_buttons(ui);
                 if let Some(error) = &self.error {
                     ui.label(error);
                 }
@@ -1651,6 +1710,14 @@ mod win {
             }
         }
     }
+    mod copy_task {
+        include!("desktop/copy_task.rs");
+    }
+    mod progress_style {
+        include!("desktop/progress_style.rs");
+    }
+    use copy_task::copy_task_args;
+
     fn review_sources(paths: &[std::ffi::OsString]) -> std::io::Result<Vec<PathBuf>> {
         if !(1..=1000).contains(&paths.len()) {
             return Err(std::io::Error::new(
@@ -1725,23 +1792,27 @@ mod win {
             }
             let path = Path::new(&args[1]);
             model.accept_queue(document::read(path)?, path);
-        } else if args.first().is_some_and(|a| a == "--review-sources") {
-            match review_sources(&args[1..]) {
-                Ok(files) => {
+        } else if args.first().is_some_and(|a| a == "--copy-task" || a == "--review-sources") {
+            model.surface = Surface::CopyTask;
+            let selection = if args[0] == "--copy-task" {
+                copy_task_args(&args[1..])
+            } else {
+                review_sources(&args[1..]).map(|sources| (sources, vec![]))
+            };
+            match selection {
+                Ok((files, destinations)) => {
                     model.files = files;
-                    model.queue_message = Some(
-                        "Review these sources, then choose a destination. Nothing has been copied."
-                            .into(),
-                    );
+                    model.dests = destinations;
                 }
                 Err(err) => model.queue_message = Some(format!("No sources were added: {err}")),
             }
         } else if !args.is_empty() {
             return Err("unknown Fluxit desktop arguments".into());
         }
+        let compact = model.surface == Surface::CopyTask;
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([780.0, 540.0])
+                .with_inner_size(if compact { [570.0, 330.0] } else { [780.0, 540.0] })
                 .with_min_inner_size([420.0, 285.0]),
             ..Default::default()
         };
@@ -1858,6 +1929,101 @@ mod win {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn task_handoff_requires_explicit_sources_and_never_starts_a_transfer() {
+            use std::ffi::OsString;
+            let root = tempfile::tempdir().unwrap();
+            let src = root.path().join("report with spaces.txt").into_os_string();
+            let dest = root.path().to_path_buf().into_os_string();
+            let flag = |s: &str| OsString::from(s);
+            let (files, dests) = copy_task_args(&[flag("--"), src.clone(), src.clone()]).unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(dests.is_empty());
+            let (files, dests) = copy_task_args(&[flag("--destination"), dest.clone(), flag("--"), src.clone()]).unwrap();
+            assert_eq!(dests, [root.path()]);
+            for invalid in [
+                vec![src.clone()],
+                vec![flag("--move"), flag("--"), src.clone()],
+                vec![flag("--destination"), dest.clone(), flag("--")],
+                vec![flag("--destination"), src.clone(), flag("--"), src],
+            ] {
+                assert!(copy_task_args(&invalid).is_err(), "accepted {invalid:?}");
+            }
+            let task = Model { surface: Surface::CopyTask, files, dests, ..Default::default() };
+            assert!(task.run.is_none());
+            assert_eq!(task.task_stage(), TaskStage::Ready);
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+
+        fn task_buttons(model: &mut Model) -> Vec<String> {
+            let ctx = egui::Context::default();
+            apply_desktop_style(&ctx);
+            ctx.enable_accesskit();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(570.0, 330.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw.clone(), |ctx| model.render(ctx));
+            ctx.run(raw, |ctx| model.render(ctx)).platform_output.accesskit_update.unwrap().nodes
+                .into_iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
+                .filter_map(|(_, n)| n.label().map(str::to_owned)).collect()
+        }
+
+        #[test]
+        fn task_surface_only_exposes_controls_relevant_to_the_active_phase() {
+            let root = tempfile::tempdir().unwrap();
+            let mut task = Model {
+                surface: Surface::CopyTask,
+                files: vec![root.path().join("source.bin")],
+                ..Default::default()
+            };
+            let has = |buttons: &[String], key: &str| buttons.iter().any(|s| s == key);
+            let no_workspace = |names: &[String]| {
+                for hidden in ["Advanced", "Preview transfer", "Favorites and presets", "Recovery files", "Add destination."] {
+                    assert!(!has(names, hidden), "{hidden} leaked into task surface");
+                }
+                assert!(!names.iter().any(|n| n.starts_with("Queued jobs")));
+            };
+            let choosing = task_buttons(&mut task);
+            no_workspace(&choosing);
+            assert!(has(&choosing, "Choose Destination") && has(&choosing, "Show Sources"));
+            assert!(!has(&choosing, "Stop") && !has(&choosing, "Retry Unresolved"));
+            task.dests.push(root.path().to_owned());
+            let ready = task_buttons(&mut task);
+            no_workspace(&ready);
+            assert!(has(&ready, "Change Destination") && has(&ready, "Copy and Verify"));
+
+            let (_tx, rx) = mpsc::sync_channel(1);
+            task.run = Some(Running {
+                rx, pause: root.path().join("pause"), stop: root.path().join("stop"),
+                paused: false, stop_requested: false, skip_dir: root.path().to_owned(), preview: false,
+            });
+            task.apply(event(serde_json::json!({"event":"job-start","id":0,"source":"source.bin","target":"target.bin"})));
+            let copying = task_buttons(&mut task);
+            no_workspace(&copying);
+            assert!(has(&copying, "Pause") && has(&copying, "Stop") && has(&copying, "Show Current Transfer"));
+            assert!(!has(&copying, "Copy and Verify") && !has(&copying, "Change Destination"));
+            assert!(!has(&copying, "Skip This File"));
+            task.task_current_open = true;
+            assert!(has(&task_buttons(&mut task), "Skip This File"));
+
+            task.apply(event(serde_json::json!({"event":"job-end","id":0,"status":"failed","error":"Destination exists"})));
+            task.recovery_report = Some(Arc::new(vec![1]));
+            task.notice(Notice::Exit(Ok(1)));
+            let failure = task_buttons(&mut task);
+            no_workspace(&failure);
+            assert!(has(&failure, "Retry Unresolved") && has(&failure, "Hide Results"));
+            assert!(!has(&failure, "Stop") && !has(&failure, "Copy and Verify"));
+
+            task.rows.clear();
+            task.evictable_rows.clear();
+            task.notice(Notice::Exit(Ok(0)));
+            let success = task_buttons(&mut task);
+            no_workspace(&success);
+            assert!(has(&success, "Show Results") && has(&success, "Close"));
+            assert!(!has(&success, "Retry Unresolved"));
         }
 
         #[test]
